@@ -1,0 +1,13 @@
+variant,bs,p50_us,p95_us,accuracy,exact_vs_full,off_drift_us,timer_cost_pct,quality
+full,32,,,,,,,
+power_v1,32,,,,,,,
+full,64,,,,,,,
+power_v1,64,,,,,,,
+full,128,,,,,,,
+power_v1,128,,,,,,,
+full,256,,,,,,,
+power_v1,256,,,,,,,
+full,512,,,,,,,
+power_v1,512,,,,,,,
+full,1024,,,,,,,
+power_v1,1024,,,,,,,

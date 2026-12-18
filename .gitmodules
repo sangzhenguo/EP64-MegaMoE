@@ -1,0 +1,25 @@
+# Copyright (c) 2026, Lu Lu
+# Modified by huangxiaolan 2026
+
+[submodule "DeepEP/third-party/shmem"]
+	path = DeepEP/third-party/shmem
+	url = https://gitcode.com/cann/shmem.git
+	branch = dev
+[submodule "DeepEP/third-party/catlass"]
+	path = DeepEP/third-party/catlass
+	url = https://gitcode.com/cann/catlass.git
+[submodule "DeepEP/third-party/deep_jit"]
+	path = DeepEP/third-party/deep_jit
+	url = https://github.com/deepseek-ai/DeepJIT.git
+[submodule "DeepEP/third-party/fmt"]
+	path = DeepEP/third-party/fmt
+	url = https://github.com/fmtlib/fmt.git
+[submodule "DeepGEMM-POD/third-party/clangd-ascend"]
+	path = DeepGEMM-POD/third-party/clangd-ascend
+	url =  https://github.com/deepseek-ai/clangd-ascend.git
+[submodule "DeepGEMM-POD/third-party/deep-jit"]
+	path = DeepGEMM-POD/third-party/deep-jit
+	url = https://github.com/deepseek-ai/DeepJIT.git
+[submodule "DeepGEMM-POD/third-party/magic_enum"]
+	path = DeepGEMM-POD/third-party/magic_enum
+	url = https://github.com/Neargye/magic_enum.git

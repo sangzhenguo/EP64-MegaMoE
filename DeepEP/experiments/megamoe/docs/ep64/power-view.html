@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EP64 · 主档性能对照</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f5f6;color:#182e3e;font:15px/1.7 "Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1180px;margin:auto;padding:24px}
+header{background:#102e3e;color:white;padding:28px;border-radius:14px}
+h1,h2,p{margin:0 0 10px}h1{font-size:28px}h2{font-size:19px}
+header p,header small{color:#c2e4df}
+section{background:white;border:1px solid #dce5e8;padding:22px;border-radius:14px;margin-top:18px}
+label{display:inline-block;margin:6px 12px 6px 0}
+select,button,input{max-width:100%;border:1px solid #c6d5da;border-radius:6px;padding:6px 10px;background:white;font:inherit;color:inherit}
+select{max-width:min(440px,100%)}
+input{display:block;margin:12px 0}button{cursor:pointer}
+.table{overflow:auto;margin:16px 0}
+table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap}
+th,td{padding:10px 13px;border-bottom:1px solid #e3ebef}
+th,td:first-child{background:#f2f6f7;font-weight:bold}
+td:first-child,th:first-child{text-align:left;position:sticky;left:0}
+.good{background:#e1f5ec;color:#075c49}.bad{background:#fbece7;color:#9d3420}
+.base{background:#e0edf6;color:#1f4d68}.muted,small{color:#527082}
+#info,#error{overflow-wrap:anywhere}#error{color:#923210}#info{margin-top:12px}
+@media(max-width:660px){main{padding:10px}header,section{padding:15px}label{display:block;margin:8px 0}select{display:block;width:100%}}
+</style>
+</head>
+<body><main>
+<header><small>ASCEND 950　/　FLASH EP64</small><h1>主档性能对照</h1>
+<p>选择本轮或多轮的 power.json，按组切换，查看每卡 32～1024 行的六档实测。文件只在本地读取，刷新后需重新选择。</p></header>
+<section>
+<h2>载入一组或多组报告</h2>
+<p>每轮先取 64 张卡中的最长耗时，再算中位数 P50 或第 95 百分位 P95。负差值表示当前版本更快。每次只在同一组内做对照。</p>
+<input id="files" aria-label="本地报告" type="file" accept=".json" multiple>
+<div id="error" role="alert"></div>
+<div id="controls" hidden>
+<label>轮次 <select id="run"></select></label>
+<label>对照 <select id="base"></select></label>
+<label>指标 <select id="metric"><option value="p50_us">P50</option><option value="p95_us">P95</option></select></label>
+<label>显示 <select id="mode"><option value="both">耗时与变化</option><option value="delta">差值 μs</option><option value="value">耗时 μs</option></select></label>
+<p id="info"></p>
+<div id="matrix" class="table" aria-live="polite"></div>
+<p class="muted">† 表示当前行或基准存在精度、完整性、漂移或计时疑问，不能只看颜色。横线表示缺测，未借用其他轮次的数据。绿色指耗时降低，红色指增加。</p>
+<details><summary>逐项诊断与数据质量</summary><div class="table" id="quality"></div></details>
+</div></section>
+<section><h2>怎么判断是否保留</h2>
+<p>full 是同事版。power_v1 保留原有调度，并在 384 专家、每卡 32、64、128、256 行时压缩回传地址。先比较 power_v1 与 full，再把对照切到 power_v1 观察单项增量。新版本还需通过独立精度验证和原有用例的性能回归。</p>
+<p>若有异常，核对两段关闭计时的耗时分布、最慢卡和输出摘要。缺少 P95、缺少精度或临时借用基线的历史数据只用于选题。</p>
+</section></main>
+<script>
+const el=id=>document.getElementById(id), sizes=[32,64,128,256,512,1024];
+let runs=[];
+function cell(tr,value,cls,header){
+    const c=document.createElement(header?'th':'td');
+    c.textContent=String(value);c.className=cls||'';tr.append(c);
+}
+function table(id,columns){
+    const t=document.createElement('table'),tr=t.insertRow();
+    for(const f of columns) cell(tr,f,'',true);
+    el(id).replaceChildren(t);return t;
+}
+function render(reset){
+    const item=runs[Number(el('run').value)];
+    const names=[...new Set(item.rows.map(r=>r.variant))];
+    if(reset){
+        el('base').replaceChildren(...names.map(n=>new Option(n,n)));
+        el('base').value=names.includes('full')?'full':names[0];
+    }
+    const base=el('base').value, metric=el('metric').value, mode=el('mode').value;
+    const data=table('matrix',['版本',...sizes.map(b=>'BS'+b)]);
+    const find=(n,b)=>item.rows.find(r=>r.variant===n&&r.bs===b);
+    el('info').textContent=[item.context,item.revision,item.source,'回归 '+item.regression].join(' · ');
+    for(const name of names){
+        const tr=data.insertRow();cell(tr,name);
+        for(const bs of sizes){
+            const row=find(name,bs), ref=find(base,bs);
+            const x=row?.[metric], y=ref?.[metric];
+            if(!x){cell(tr,'—');continue}
+            const d=x-y, pct=100*d/y;
+            const txt=mode==='delta'?(!y?'—':(d>0?'+':'')+d.toFixed(3)):
+                x.toFixed(3)+(mode==='both'&&y&&name!==base?' ('+(pct>0?'+':'')+pct.toFixed(2)+'%)':'');
+            cell(tr,txt+(row.quality!=='OK'||ref?.quality!=='OK'?' †':''),
+                name===base?'base':!y?'':pct<0?'good':pct>0?'bad':'');
+        }
+    }
+    const checks=table('quality',['版本','BS','精度','与 full 完全一致','前后漂移 μs','计时开销 %','质量标记']);
+    for(const r of item.rows){
+        const tr=checks.insertRow();
+        for(const x of [r.variant,r.bs,r.accuracy,r.exact_vs_full,r.off_drift_us?.toFixed(3),r.timer_cost_pct?.toFixed(2),r.quality])
+            cell(tr,x==null||x===''?'—':x);
+    }
+}
+el('files').onchange=async()=>{
+    el('controls').hidden=true;el('error').textContent='';runs=[];
+    try{
+        for(const file of el('files').files){
+            const r=JSON.parse(await file.text()), keys=new Set();
+            if(!r.label||!r.rows?.length||r.regression==='INCOMPLETE')throw Error('请选择完整的 power.json');
+            for(const row of r.rows){
+                const key=row.variant+'_'+row.bs;
+                if(keys.has(key)||!sizes.includes(row.bs)||!row.variant||!Number.isFinite(row.p50_us)||row.p50_us<=0||
+                    (row.p95_us!=null&&(!Number.isFinite(row.p95_us)||row.p95_us<row.p50_us)))throw Error('重复或无效的测量行 '+key);
+                keys.add(key);
+            }
+            runs.push(r);
+        }
+        if(!runs.length)return;
+        el('run').replaceChildren(...runs.map((v,i)=>new Option(v.label,String(i))));
+        render(true);el('controls').hidden=false;
+    }catch(e){el('error').textContent='未加载。'+e.message}
+};
+el('run').onchange=()=>render(true);
+for(const id of ['base','metric','mode'])el(id).onchange=()=>render(false);
+</script></body></html>
