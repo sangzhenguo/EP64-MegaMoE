@@ -62,6 +62,10 @@ public:
             for (uint32_t bank = 0U; bank < 2U; ++bank) {
                 const uint32_t peer = gmmExecutionConfig_.blockJob.jobIndex + 32U * bank;
                 if ((postedPeers_ >> bank) & 1U) {
+#if defined(EP64_PAIR_TRACE)
+                    Ep64PairScope checkpoint(&timer_, OptimizedAscendTimer::AIV_UDMA_MARKER);
+                    checkpoint.Tag(peer);
+#endif
                     // SHMEM SO on QP 0 orders all prior RO writes to this peer.
                     aclshmemx_udma_qp_put_nbi<int32_t,PIPE_S,ACLSHMEMX_UDMA_OP_CONFIG_SO>(
                         signal,marker,nullptr,1U,peer,0U,0U);
@@ -81,8 +85,13 @@ public:
             if (!this->dualQuiet_ || GetSubBlockIdx() != 1U) return;
             timer_.StartSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
             for (uint32_t bank = 0U; bank < 2U; ++bank) {
-                if ((postedPeers_ >> bank) & 1U)
+                if ((postedPeers_ >> bank) & 1U) {
+#if defined(EP64_PAIR_TRACE)
+                    Ep64PairScope quiet(&timer_, OptimizedAscendTimer::AIV_UDMA_QUIET);
+                    quiet.Tag(gmmExecutionConfig_.blockJob.jobIndex + 32U * bank);
+#endif
                     aclshmemx_udma_qp_quiet(gmmExecutionConfig_.blockJob.jobIndex + 32U * bank, 0U);
+                }
             }
             timer_.EndSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
         }
@@ -324,6 +333,11 @@ private:
                 }
 #endif
             }
+#endif
+#if defined(EP64_PAIR_TRACE)
+            // Positive remote range only. Includes descriptor preparation and all submits to this peer.
+            Ep64PairScope send(&timer_, OptimizedAscendTimer::AIV_UDMA_SEND);
+            send.Tag(peer, begin.expertIdx, begin.tokenIndexInExpert + (a - first), b - a);
 #endif
             // One batch per destination, with at most sixteen 64-byte descriptors.
             // Reuse the staging area that the scalar route reader leaves untouched.
@@ -701,6 +715,9 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     timer_.SetSlice(begin.expertIdx, begin.tokenIndexInExpert, rows);
     if constexpr (ASYNC_GMM1) {
         // issued探测成功才排入等待，避免抢占AIV1后阻止尚未提交任务所需的Dispatch。
+#if defined(EP64_PAIR_TRACE)
+        Ep64PairScope resultReady(&timer_, OptimizedAscendTimer::AIV_GMM1_RESULT_WAIT);
+#endif
         Gmm1AsyncCompletion::WaitConsumer(readySequence);
     }
     activationReadyFlag_ = RunReadyGmm1ActivationTileA8W4<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
@@ -808,8 +825,12 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRece
     timer_.SetSlice(begin.expertIdx, begin.tokenIndexInExpert,
                     cursor.slice.end.globalTokenIndex - begin.globalTokenIndex);
     {
+#if defined(EP64_PAIR_TRACE)
+        Ep64PairScope resultReady(&timer_, OptimizedAscendTimer::AIV_GMM2_RESULT_WAIT);
+#else
         OptimizedAscendTimerWaitScope wait(timer_.Enabled() ? &timer_ : nullptr,
                                            OptimizedAscendTimer::AIV_COMBINE_WAIT);
+#endif
         Gmm2AivCompletion::WaitConsumer();
     }
     NotifyTokenCombineSliceReady<true>(params_, begin.expertIdx, begin.tokenIndexInExpert);
@@ -950,8 +971,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         // Time the two QP drains without moving any completion boundary.
         timer_.StartSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
         for (uint32_t bank = 0U; bank < 2U; ++bank) {
-            if ((postedPeers_ >> bank) & 1U)
+            if ((postedPeers_ >> bank) & 1U) {
+#if defined(EP64_PAIR_TRACE)
+                Ep64PairScope quiet(&timer_, OptimizedAscendTimer::AIV_UDMA_QUIET);
+                quiet.Tag(gmmExecutionConfig_.blockJob.jobIndex + 32U * bank);
+#endif
                 aclshmemx_udma_qp_quiet(gmmExecutionConfig_.blockJob.jobIndex + 32U * bank, 0U);
+            }
         }
         timer_.EndSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
     }
@@ -1083,12 +1109,20 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 #endif
     uint32_t groupsMod32 = 0U;
     if (!computeReplay_) {
+#if defined(EP64_PAIR_TRACE)
+        const auto meta = g_coreType == AIC ? OptimizedAscendTimer::AIC_METADATA_WAIT :
+            (GetSubBlockIdx() == 1U ? OptimizedAscendTimer::AIV_METADATA : OptimizedAscendTimer::AIV_METADATA_WAIT);
+        const int metaSlot = timer_.BeginBoundary(meta);
+#endif
         const int32_t produced = PrepareMoeExpertTokenCountTable<false, true, GMM1_TILE_M>(
             commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
         // Only AIV1 can return a nonzero publication. All external readers
         // still wait for the matching local table before using GM counts.
         const int32_t readyState = produced != 0 ? produced : WaitForMoeExpertTokenCountReady(
             params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
+#if defined(EP64_PAIR_TRACE)
+        timer_.EndBoundary(meta, metaSlot);
+#endif
         groupsMod32 = static_cast<uint32_t>(readyState) >> 2U;
         if (readyState == 1) {
             // 本rank无routed任务，不创建空wave和三个逐专家游标。

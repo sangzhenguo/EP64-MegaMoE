@@ -994,7 +994,13 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
                 RANK_SYNC_COUNTER_OFFSET_BYTES + static_cast<uint64_t>(aivJob_.jobIndex) * RANK_SYNC_COUNTER_SLOT_BYTES);
             const int32_t next = ReadGmByPassDCache(epoch) + 1;
             auto* flags = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.rankSyncInWorldPtr);
+#if defined(EP64_PAIR_TRACE)
+            const int incoming = timer_.BeginBoundary(OptimizedAscendTimer::AIV_REMOTE_READY_WAIT);
+#endif
             GmSignalWaitBarrier(flags + aivJob_.jobIndex * INT_CACHELINE, next);
+#if defined(EP64_PAIR_TRACE)
+            timer_.EndBoundary(OptimizedAscendTimer::AIV_REMOTE_READY_WAIT, incoming);
+#endif
             PipeBarrier<PIPE_ALL>();
             SyncAll<true>();
             WriteGmByPassDCache(epoch, next);
@@ -1009,6 +1015,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
             tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig
 #if defined(EP64_EARLY_REDUCE) && defined(__DAV_C310__) && defined(DEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE)
             , earlyMask
+#elif defined(EP64_PAIR_TRACE)
+            , 0U
+#endif
+#if defined(EP64_PAIR_TRACE)
+            , &timer_
 #endif
         );
         timer_.End(OptimizedAscendTimer::AIV_UNPERMUTE);

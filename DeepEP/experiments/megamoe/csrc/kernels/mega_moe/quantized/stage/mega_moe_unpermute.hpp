@@ -14,6 +14,7 @@
 
 #include "../../common/mega_moe_mxfp8_utils.hpp"
 #include "../common/mega_moe_utils.hpp"
+#include "../common/ascend_timer_v2_device.hpp"
 #include "mega_moe_unpermute_fused.hpp"
 
 namespace MegaMoeOptimizedImpl {
@@ -280,7 +281,11 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                                               TokenUnpermuteScratch& scratch,
                                               const MegaMoeUnpermuteBufferConfig& buffers, const WorkRange& range,
                                               const GlobalTensor<bfloat16_t>& input, GlobalTensor<bfloat16_t>& output,
-                                              uint32_t skipMask = 0U)
+                                              uint32_t skipMask = 0U
+#if defined(EP64_PAIR_TRACE)
+                                              , OptimizedAscendTimerDevice* pairTimer = nullptr
+#endif
+                                              )
 {
     const uint32_t prefixBytes = (buffers.inputBufferCount + 1U) * (buffers.bf16SlotElementCount * sizeof(bfloat16_t) +
                                                                     buffers.fp32SlotElementCount * sizeof(float));
@@ -316,10 +321,17 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                 const uint32_t group = token / Gmm1TileM;
                 // 本核顺序处理连续 token，已就绪的组在本次 launch 内无需重复轮询。
                 if (group != lastSharedGroup) {
+#if defined(EP64_PAIR_TRACE)
+                    Ep64PairScope sharedWait(pairTimer, OptimizedAscendTimer::AIV_SHARED_RESULT_WAIT);
+#endif
                     WaitForSharedExpertResult<Gmm1TileM>(common, params, group, 0U);
                     lastSharedGroup = group;
                 }
             }
+#if defined(EP64_PAIR_TRACE)
+            Ep64PairScope reduce(pairTimer, OptimizedAscendTimer::AIV_REDUCE_ISSUE);
+            reduce.Tag(-1, 0, static_cast<uint32_t>(token));
+#endif
             for (uint32_t channel = 0; channel < common.tokenHiddenDim; channel += chunk) {
                 const uint32_t columns = Min(chunk, common.tokenHiddenDim - channel);
                 const uint32_t slot = sequence++ % 2U;
@@ -351,6 +363,9 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
     }
+#if defined(EP64_PAIR_TRACE)
+    Ep64PairScope drain(pairTimer, OptimizedAscendTimer::AIV_REDUCE_DRAIN);
+#endif
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     return true;
@@ -361,7 +376,11 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
 __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
                                        const Params& params, TokenUnpermuteScratch& scratch,
-                                       const MegaMoeUnpermuteBufferConfig& bufferConfig, uint32_t skipMask = 0U)
+                                       const MegaMoeUnpermuteBufferConfig& bufferConfig, uint32_t skipMask = 0U
+#if defined(EP64_PAIR_TRACE)
+                                              , OptimizedAscendTimerDevice* pairTimer = nullptr
+#endif
+                                              )
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -390,7 +409,11 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
 #if defined(DEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE)
         if (common.sharedExpertNum == 1U && TryFusedTokenUnpermute<true, Gmm1TileM>(
                                                 common, params, scratch, bufferConfig, tokenRange, expandedX, output,
-                                                skipMask)) {
+                                                skipMask
+#if defined(EP64_PAIR_TRACE)
+                                                , pairTimer
+#endif
+                                                )) {
             return;
         }
 #endif

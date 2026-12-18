@@ -130,10 +130,13 @@ def make_plan(args):
         raise ValueError("Invalid SSH_PORT")
     hosts = select_hosts(json.loads(args.hosts_file.read_text(encoding="utf-8")), args.ep_size, args.master_ip)
     environment = {name: os.environ.get(name, "") for name in ("CONDA_BASE", "CONDA_ENV", "ASCEND_ENV")}
-    missing = [name for name, value in environment.items() if not value.strip()]
+    venv = os.environ.get("EP64_VENV", "")
+    if venv and not PurePosixPath(venv).is_absolute():
+        raise ValueError("EP64_VENV must be an absolute path on each remote host")
+    missing = [name for name, value in environment.items() if not value.strip() and (not venv or name=="ASCEND_ENV")]
     if missing:
         raise ValueError("Set remote environment explicitly: " + ", ".join(missing))
-    for name in ("CONDA_BASE", "ASCEND_ENV"):
+    for name in (("ASCEND_ENV",) if venv else ("CONDA_BASE", "ASCEND_ENV")):
         if not PurePosixPath(environment[name]).is_absolute():
             raise ValueError(f"{name} must be an absolute path on each remote host")
     wheel = str(args.wheel.resolve(strict=True)) if args.wheel else None
@@ -157,13 +160,14 @@ def make_plan(args):
         user=user,
         auth=auth,
         ssh_port=ssh_port,
+        venv=venv,
         conda_base=environment["CONDA_BASE"],
         conda_env=environment["CONDA_ENV"],
         ascend_env=environment["ASCEND_ENV"],
     )
 
 
-def remote_script(plan, run_dir, rank, stage, bs=None):
+def remote_script(plan, run_dir, rank, stage, bs=None, argv=None):
     q = shlex.quote
     command = '"$PYTHON" -I ' + shlex.join(
         [
@@ -177,10 +181,17 @@ def remote_script(plan, run_dir, rank, stage, bs=None):
         + (["--bs", str(bs)] if bs is not None else [])
     )
     # 独立进程组只包含本阶段的子进程；连接断开/中断不使用全局 pkill。
-    return f"""set -eo pipefail
-source {q(plan["conda_base"] + "/etc/profile.d/conda.sh")}
+    if argv is not None:
+        command = '"$PYTHON" ' + shlex.join([str(item) for item in argv])
+    if plan.get("venv"):
+        activate = f'source {q(plan["venv"] + "/bin/activate")}\nTASK_CONDA_PREFIX={q(plan["venv"])}'
+    else:
+        activate = f"""source {q(plan["conda_base"] + "/etc/profile.d/conda.sh")}
 conda activate {q(plan["conda_env"])}
 TASK_CONDA_PREFIX="${{CONDA_PREFIX:?Conda activation failed}}"
+"""
+    return f"""set -eo pipefail
+{activate}
 source {q(plan["ascend_env"])}
 export PYTHON="$TASK_CONDA_PREFIX/bin/python"
 export PATH="$TASK_CONDA_PREFIX/bin:$PATH"
@@ -205,7 +216,7 @@ exit "$rc"
 """
 
 
-def run_stage(plan, run_dir, stage, ranks=None, bs=None, password=None):
+def run_stage(plan, run_dir, stage, ranks=None, bs=None, password=None, node_argv=None):
     ranks = list(range(len(plan["hosts"]))) if ranks is None else ranks
     pending, files = {}, []
     started = time.monotonic()
@@ -239,7 +250,8 @@ def run_stage(plan, run_dir, stage, ranks=None, bs=None, password=None):
             print(f"[START] {stage} node={rank} host={plan['hosts'][rank]} log={path}", flush=True)
             proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, env=env)
             pending[proc] = (rank, path)
-            proc.stdin.write(remote_script(plan, run_dir, rank, stage, bs).encode())
+            argv = node_argv(rank) if node_argv else None
+            proc.stdin.write(remote_script(plan, run_dir, rank, stage, bs, argv).encode())
             proc.stdin.close()
         while pending:
             if time.monotonic() - started > plan["timeout"]:

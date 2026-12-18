@@ -60,10 +60,13 @@ def staged_sources(root, variant):
     if not variant:
         yield root
         return
+    root = Path(root).resolve()
     option = VARIANTS[variant]
     with tempfile.TemporaryDirectory(prefix="deepep-ep64-") as tmp:
         stage = Path(tmp) / "src"
-        subprocess.run(["git", "clone", "-q", "--shared", "--no-recurse-submodules", str(root), str(stage)], check=True)
+        top = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=root, text=True).strip())
+        subprocess.run(["git", "clone", "-q", "--shared", "--no-recurse-submodules", str(top), str(stage)], check=True)
+        stage = stage / root.resolve().relative_to(top.resolve())
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=stage, text=True).strip()
         # These two header-only dependencies are resolved relative to CMAKE_SOURCE_DIR.
         # SHMEM and CATLASS use the absolute SDK paths supplied by build.py.
@@ -78,13 +81,16 @@ def staged_sources(root, variant):
         flags = []
         if option is None:
             # Keep the same benchmark, CPU reference, wheel and cluster launcher.
-            subprocess.run(
-                ["git", "restore", "--source", UPSTREAM, "--", "csrc", "python/deep_ep_experimental/megamoe/api.py"],
-                cwd=path,
-                check=True,
-            )
+            # The combined repository has its own history, so a fresh offline clone
+            # carries the two original DeepEP regression inputs explicitly.
+            pinned = stage.parent / "baselines" / "DeepEP-b4adf14"
+            (path / "csrc").rename(Path(tmp) / "candidate-csrc")
+            shutil.copytree(pinned / "csrc", path / "csrc")
+            shutil.copy2(pinned / "api.py", path / "python/deep_ep_experimental/megamoe/api.py")
         else:
             flags = ["-DEP64_PROBE=1"]
+            if variant == "tag32":
+                flags.append("-DEP64_PAIR_TRACE=1")
             if option:
                 flags.extend("-DEP64_" + flag for flag in option.split())
             cmake = path / "CMakeLists.txt"

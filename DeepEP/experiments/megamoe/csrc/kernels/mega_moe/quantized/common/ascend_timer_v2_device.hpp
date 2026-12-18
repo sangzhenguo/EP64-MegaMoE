@@ -166,6 +166,17 @@ public:
         }
         return BeginRaw(static_cast<int>(type), AscendC::GetSystemCycle(), waveId_);
     }
+#if defined(EP64_PAIR_TRACE)
+    // The caller supplies an actual peer range, never an inferred tile ID.
+    __aicore__ inline void PairTag(OptimizedAscendTimer::DynamicTimingType type, int slot, int peer,
+                                   int expert, uint32_t first, uint32_t rows)
+    {
+        if (slot < 0) return;
+        const int offset = metadataBase_ + (static_cast<int>(type) * OptimizedAscendTimer::MAX_DYNAMIC_ITER + slot) * 2;
+        WriteValue(offset, static_cast<int64_t>((static_cast<uint64_t>(expert + 1) << 32) | first));
+        WriteValue(offset + 1, static_cast<int64_t>((static_cast<uint64_t>(peer + 1) << 32) | rows));
+    }
+#endif
     __aicore__ inline void EndBoundary(OptimizedAscendTimer::DynamicTimingType type, int index)
     {
         if (Enabled() && index >= 0) {
@@ -246,6 +257,11 @@ public:
                             coreId_ * OptimizedAscendTimer::DYNAMIC_ITER_PER_CORE_ALIGN + typeId;
             WriteValue(index, dynamicCounts_[typeId]);
         }
+#if defined(EP64_PAIR_TRACE)
+        static_assert(OptimizedAscendTimer::DYNAMIC_ITER_PER_CORE_ALIGN > OptimizedAscendTimer::DYNAMIC_TYPE_COUNT);
+        WriteValue(OptimizedAscendTimer::N_TIMING_COUNTER +
+                   (coreId_ + 1) * OptimizedAscendTimer::DYNAMIC_ITER_PER_CORE_ALIGN - 1, 1);
+#endif
     }
 
 private:
@@ -334,6 +350,27 @@ private:
         WriteValue(BufferIndex(timingId) + 1, cycle);
     }
 };
+
+#if defined(EP64_PAIR_TRACE)
+// Independent boundary: nested observations cannot pause or overwrite the active tile.
+class Ep64PairScope {
+    OptimizedAscendTimerDevice* timer_;
+    OptimizedAscendTimer::DynamicTimingType type_;
+    int slot_;
+public:
+    __aicore__ inline Ep64PairScope(OptimizedAscendTimerDevice* timer,
+                                   OptimizedAscendTimer::DynamicTimingType type)
+        : timer_(timer), type_(type), slot_(timer ? timer->BeginBoundary(type) : -1) {}
+    __aicore__ inline void Tag(int peer, int expert = 0, uint32_t first = 0U, uint32_t rows = 1U)
+    {
+        if (slot_ >= 0) timer_->PairTag(type_, slot_, peer, expert, first, rows);
+    }
+    __aicore__ inline ~Ep64PairScope()
+    {
+        if (slot_ >= 0) timer_->EndBoundary(type_, slot_);
+    }
+};
+#endif
 
 class OptimizedAscendTimerTileScope {
 public:

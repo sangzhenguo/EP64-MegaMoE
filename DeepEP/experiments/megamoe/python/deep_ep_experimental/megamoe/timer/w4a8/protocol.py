@@ -50,6 +50,18 @@ DYNAMIC_NAMES = [
     "AIV_COMBINE_ISSUE",
     "AIV_SHARED_GMM2_WAIT",
     "AIV_SHARED_GMM2_WRITEBACK",
+    "AIC_METADATA_WAIT",
+    "AIV_METADATA",
+    "AIV_METADATA_WAIT",
+    "AIV_GMM1_RESULT_WAIT",
+    "AIV_GMM2_RESULT_WAIT",
+    "AIV_UDMA_SEND",
+    "AIV_UDMA_MARKER",
+    "AIV_UDMA_QUIET",
+    "AIV_REMOTE_READY_WAIT",
+    "AIV_SHARED_RESULT_WAIT",
+    "AIV_REDUCE_ISSUE",
+    "AIV_REDUCE_DRAIN",
 ]
 
 # W4 动态槽保存 tile/slice；其他路径保持原有区间协议。
@@ -95,6 +107,8 @@ def _layout(names):
     )
 
 
+PAIR_VERSION = 1
+PRIOR_LAYOUT = _layout(DYNAMIC_NAMES[:31])
 LAYOUT = _layout(DYNAMIC_NAMES)
 LEGACY_LAYOUT = _layout(DYNAMIC_NAMES[:16])
 COUNTERS_PER_CORE = LAYOUT.counters_per_core
@@ -110,6 +124,8 @@ TOTAL_BUFFER_SIZE = LAYOUT.total
 def layout_for_size(size):
     if size == LAYOUT.total:
         return LAYOUT
+    if size == PRIOR_LAYOUT.total:
+        return PRIOR_LAYOUT
     if size == LEGACY_LAYOUT.total:
         return LEGACY_LAYOUT
     raise ValueError(f"Invalid W4A8 timer size {size}; expected {LAYOUT.total} or {LEGACY_LAYOUT.total} int64 values")
@@ -139,6 +155,14 @@ def task_metadata(raw, core_id, logical_index, layout=LAYOUT):
         granularity="tile" if n_tile >= 0 else "slice",
     )
     family = layout.names[dynamic_index // MAX_DYNAMIC_ITER]
+    if family.startswith("AIV_UDMA_"):
+        if not 0 <= n_tile < 64:
+            raise ValueError(f"invalid peer {n_tile}")
+        if family == "AIV_UDMA_SEND":
+            return dict(peer=n_tile, expert_id=expert, row_start=row_start, row_count=row_count)
+        return dict(peer=n_tile)
+    if family == "AIV_REDUCE_ISSUE":
+        return dict(token=row_start)
     if "_SHARED_" in family:
         result["expert_kind"] = "shared"
     if n_tile >= 0:
