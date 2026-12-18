@@ -18,7 +18,7 @@ for root in (Path(__file__).resolve().parents[1] / "DeepEP", Path.cwd()):
 from deep_ep._timer import merge_intervals
 from deep_ep_experimental.megamoe.timer import parse_rank_list
 from deep_ep_experimental.megamoe.timer.w4a8 import protocol as P
-from paired import POD_REV, align, compare, paired_trace
+from paired import POD_REV, align, check_ep_work, compare, paired_trace, summary_md
 
 LANES = ("AIC", "AIV0", "AIV1")
 RATE = 1000
@@ -154,7 +154,9 @@ def ep_events(path):
                 a, b = v[pos], v[pos + 1]
                 if a == b == 0 and family != "KERNEL_TIMING":
                     # Fixed phases may be absent, and wait slots share tile indices.
-                    if index >= 0 and "WAIT" not in family:
+                    if index >= 0 and (
+                        family in P.DYNAMIC_NAMES[31:] or "WAIT" not in family
+                    ):
                         raise ValueError(f"Unwritten event {family} {c} {index}")
                     continue
                 wave = v[P.WAVE_ID_OFFSET + c * P.WAVE_ID_PER_CORE + slot]
@@ -441,9 +443,13 @@ def main():
         stats["max_rank_relative_l2"] = max(e["relative_l2"] for e in errors)
     results, stages, aligned, overlay = [], [], [], []
     for rank in ranks:
-        summary, rows, trace = summarize(
-            ep_events(timer / f"rank_{rank}_npu_time.bin"), rank, "DeepEP"
-        )
+        events = ep_events(timer / f"rank_{rank}_npu_time.bin")
+        if args.ep_dir:
+            probe = read(timer / f"capture_{rank}.json")["diagnostic"]
+            stats.setdefault("work", []).append(
+                check_ep_work(events, rank, args.bs, probe)
+            )
+        summary, rows, trace = summarize(events, rank, "DeepEP")
         stages.extend(rows)
         results.append(summary)
         aligned.extend(align(trace, "DeepEP", rank, args.bs))
@@ -482,6 +488,10 @@ def main():
     )
     write_csv(args.out / "stages.csv", stages)
     stats["status"] = "PARTIAL_COVERAGE" if missing else "SELECTED_RANKS_DECODED"
+    if args.dg_dir:
+        (args.out / "SUMMARY.md").write_text(
+            summary_md(stats, aligned), encoding="utf8"
+        )
     print("Missing event categories:", len(missing))
     for row in stats.get("performance", []):
         print(row)

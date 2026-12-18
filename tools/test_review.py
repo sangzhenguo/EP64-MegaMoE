@@ -52,7 +52,11 @@ def fixture_run(tmp):
                     "api_hash": "fake",
                     "revision": "test" if engine == "ep" else paired.POD_REV,
                     "samples": rows,
-                    "diagnostic": {"packed_route": 1, "transport": "udma"},
+                    "diagnostic": {
+                        "packed_route": 1,
+                        "transport": "udma",
+                        "remote_rows": 0,
+                    },
                     "finite": True,
                     "counts_equal": True,
                     "off_on_bitwise": True,
@@ -276,3 +280,66 @@ def test_real_pod_exporter(tmp_path):
         raw[off], raw[off + 1], raw[off + d["VERSION_OFFSET"]] = 1000, 230000, 11
     d["export_trace"](raw, tmp_path, rank=9)
     assert len(R.dg_events(tmp_path, 9)) == 96
+
+
+def test_plan_with_shared_venv(tmp_path, monkeypatch, capsys):
+    import lab
+
+    suite = tmp_path / "flash_test"
+    run = tmp_path / "ep64_plan"
+    hosts = {"hosts": [f"192.0.2.{r + 1}" for r in range(8)]}
+    save(tmp_path / "hosts.json", hosts)
+    save(suite / "runs.json", [run.name])
+    save(
+        run / "launch.json",
+        dict(
+            hosts,
+            ep64_variant="tag32",
+            mode="perf",
+            measure_timer=True,
+            config={"bs_values": [128]},
+        ),
+    )
+    save(run / "success.json", {"run_id": run.name, "prepared_only": False})
+    save(
+        run / "ep64_build.json", {"flags": ["-DEP64_ROUTE_TAG", "-DEP64_PAIR_TRACE=1"]}
+    )
+    (suite / "summary.csv").write_text(
+        "run,accuracy,bs,variant,accuracy_run\n" + "ep64_plan,PASS,128,tag32,ep64_acc\n"
+    )
+    monkeypatch.setenv("EP64_VENV", "/opt/ep64-venv")
+    monkeypatch.setenv("ASCEND_ENV", "/opt/ascend/set_env.sh")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lab",
+            "run",
+            "--suite",
+            str(suite),
+            "--hosts-file",
+            str(tmp_path / "hosts.json"),
+            "--bs",
+            "128",
+            "--dir",
+            str(tmp_path / "out"),
+            "--port",
+            "29901",
+            "--plan",
+        ],
+    )
+    lab.main()
+    script = capsys.readouterr().out
+    assert "source /opt/ep64-venv/bin/activate" in script and "--node-rank 0" in script
+    assert not (tmp_path / "out").exists()
+
+
+def test_payload_coverage():
+    send = (0, "AIV1", "AIV_UDMA_SEND", 10, 20, {"peer": 12, "row_count": 3})
+    reduce = (0, "AIV0", "AIV_REDUCE_ISSUE", 30, 40, {"token": 0})
+    probe = {"remote_rows": 3}
+    assert paired.check_ep_work([send, reduce], 5, 1, probe)["reduced_tokens"] == 1
+    with pytest.raises(ValueError, match="send coverage"):
+        paired.check_ep_work([send], 12, 1, probe)
+    with pytest.raises(ValueError, match="reduced tokens"):
+        paired.check_ep_work([send, reduce, reduce], 5, 2, probe)
