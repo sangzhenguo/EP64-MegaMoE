@@ -10,6 +10,12 @@
 |计算结果就绪|AIV_GMM2_RESULT_WAIT 结束|AIV_COMBINE_WAIT 结束|消费方通过已有依赖确认第二层路由专家结果可读。POD 同时归还事件槽。第一层就绪在 DeepEP 另记 AIV_GMM1_RESULT_WAIT。|
 |最终汇总|AIV_REDUCE_ISSUE 开始|AIV_REDUCE_ISSUE 开始|第一批可用返回值进入加权汇总。DeepEP 的融合路径按 token 记，包含取数、计算与输出提交。与 POD 每段工作量不同。|
 
+## 硬件流水与内部时间线
+
+先读 SUMMARY.md 的硬件表。若 tag32 的矩阵乘利用率偏低，结合 aligned.json 和 rank_R_local.json 查第一层输入就绪、第二层结果等待。若向量核标量执行占比高，查逐目标卡发送、路由地址构造和轮询。若搬运占比高，核对输入读取与回传写入是否重叠。一次调用的硬件比例不能直接归属于某个内部事件，也不能相加推算空闲时间。
+
+hardware.json 在 Kernel 参数中保留各次 Level1 样本，独立于算子内部流水图。原生 Profiler 时间线和 Kernel 详情在对应 hardware_R 目录。AIC 与 AIV 属于一个融合算子的两类硬件资源，不能用两个假设的连续时间段代替硬件测量。硬件占比数据缺失时优先检查导出的原始 CSV 和工具链支持。
+
 ## 额外观察点
 
 - **接收卡能否开始工作**　DeepEP 的 AIV_UDMA_MARKER 对应按序发送的完成通知，AIV_REMOTE_READY_WAIT 结束表示接收核心等到了所需通知。后面还有卡内同步。AIV_FINAL_CROSS_RANK_WAIT 含更大的同步区间。POD 的 AIV_FINAL_REDUCE_POLL 可能包含有用工作。不要把整个轮询区间记为浪费。

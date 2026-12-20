@@ -80,6 +80,13 @@ def main():
             required=True,
             help="new shared directory per BS and repetition",
         )
+        if mode in ("pair", "run", "report"):
+            sub.add_argument(
+                "--capture",
+                choices=("detail", "benchmark"),
+                default="detail",
+                help="detail records Level1 + device events; benchmark only writes timing CSV",
+            )
         if mode in ("pair", "run"):
             if mode == "pair":
                 sub.add_argument(
@@ -118,6 +125,24 @@ def main():
     run = select(args.suite.resolve(), args.bs)
     out = args.dir.resolve()
     common = ["--run", run, "--bs", args.bs]
+
+    def report():
+        if args.capture == "benchmark":
+            from measurement import benchmark_report
+
+            benchmark_report(run, args.bs, out)
+        else:
+            invoke(
+                HERE / "review.py",
+                *common,
+                "--ep-dir",
+                out / "ep",
+                "--dg-dir",
+                out / "pod",
+                "--out",
+                out / "report",
+            )
+
     if args.mode == "run":
         # Rebuild the launch plan from the user's own host list and environment.
         import getpass
@@ -164,6 +189,8 @@ def main():
                 args.port,
                 "--node-rank",
                 rank,
+                "--capture",
+                args.capture,
                 "--order",
                 args.order,
                 "--ranks",
@@ -181,34 +208,16 @@ def main():
         batch_launch.run_stage(
             plan, out, "pair", bs=args.bs, password=password, node_argv=node
         )
-        invoke(
-            HERE / "review.py",
-            *common,
-            "--ep-dir",
-            out / "ep",
-            "--dg-dir",
-            out / "pod",
-            "--out",
-            out / "report",
-        )
+        report()
     elif args.mode == "inspect":
         invoke(HERE / "review.py", *common, "--out", out / "initial")
     elif args.mode == "report":
-        invoke(
-            HERE / "review.py",
-            *common,
-            "--ep-dir",
-            out / "ep",
-            "--dg-dir",
-            out / "pod",
-            "--out",
-            out / "report",
-        )
+        report()
     else:
         if not 1024 <= args.port <= 65533:
             parser.error("Invalid port range")
         ranks = args.ranks
-        if ranks == "auto":
+        if ranks == "auto" and args.capture == "detail":
             # Use only off samples from the completed seed run, identically on all nodes.
             from review import slow_ranks
 
@@ -246,6 +255,8 @@ def main():
                 0,
                 HERE / "capture.py",
                 *common,
+                "--capture",
+                args.capture,
                 "--engine",
                 engine,
                 "--ranks",

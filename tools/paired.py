@@ -43,6 +43,7 @@ PAIRS = {
 }
 CONTEXT = [
     "AIV_METADATA",
+    "AIV_METADATA_WAIT",
     "AIC_GMM1_ISSUE",
     "AIV_GMM1_RESULT_WAIT",
     "AIC_GMM2_ISSUE",
@@ -247,6 +248,7 @@ def summary_md(stats, aligned):
     a, b = stats["performance"]
     lines = [
         f"# EP64 · BS{stats['bs']} · tag32 与 POD",
+        f"\n计时方式为 {a['clock']}，请勿跨计时方式混合历史数据。",
         f"\n关闭打点后 tag32 比 POD 的 P50 差 {a['gap_us']:+.3f} µs（{a['gap_pct']:+.2f}%），P95 差 {a['p95_gap_us']:+.3f} µs。正数表示 tag32 用时更长。\n",
         "|实现|P50 µs|P95 µs|P99 µs|开启打点的 P50 变化|首段 / 末段 P50 µs|",
         "|---|---:|---:|---:|---:|---:|",

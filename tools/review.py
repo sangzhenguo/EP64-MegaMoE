@@ -18,6 +18,8 @@ for root in (Path(__file__).resolve().parents[1] / "DeepEP", Path.cwd()):
 from deep_ep._timer import merge_intervals
 from deep_ep_experimental.megamoe.timer import parse_rank_list
 from deep_ep_experimental.megamoe.timer.w4a8 import protocol as P
+from hardware import export_detail
+from measurement import DETAIL_ROUNDS
 from paired import POD_REV, align, check_ep_work, compare, paired_trace, summary_md
 
 LANES = ("AIC", "AIV0", "AIV1")
@@ -91,6 +93,7 @@ def slow_ranks(folder, bs):
 def verify(run, bs, folder, ranks, engine):
     builds = set()
     changed = []
+    clocks = set()
     for r in range(64):
         data = read(folder / f"capture_{r}.json")
         match = read(run / f"bs_{bs}/rank_{r}/bs_{bs}/match.json")
@@ -107,17 +110,32 @@ def verify(run, bs, folder, ranks, engine):
             or not data["revision"]
         ):
             raise ValueError(f"Non-matching capture {engine} rank {r}")
+        clock = data.get("clock", "Level0")
+        clocks.add(clock)
+        if clock == "NPU Event" and data.get("hardware_rounds") != (
+            DETAIL_ROUNDS if r in data["requested"] else 0
+        ):
+            raise ValueError(f"unexpected hardware rounds {engine} rank {r}")
         if not data["off_on_bitwise"]:
             changed.append(r)
         builds.add((data["revision"], data["api_hash"], tuple(data["requested"])))
-    if len(builds) != 1:
+    if (
+        len(builds) != 1
+        or len(clocks) != 1
+        or not clocks.issubset({"NPU Event", "Level0"})
+    ):
         raise ValueError(f"Mixed builds or captures in {folder}")
     revision, api_hash, _ = builds.pop()
     if engine == "pod" and revision != POD_REV:
         raise ValueError("Unexpected DeepGEMM-POD revision")
     if engine == "ep" and revision != read(run / "ep64_build.json")["commit"]:
         raise ValueError("Unexpected DeepEP revision")
-    return {"revision": revision, "api_hash": api_hash, "not_bitwise_ranks": changed}
+    return {
+        "revision": revision,
+        "api_hash": api_hash,
+        "not_bitwise_ranks": changed,
+        "clock": clocks.pop(),
+    }
 
 
 def ep_events(path):
@@ -400,6 +418,12 @@ def main():
         r for r in range(64) if (timer / f"rank_{r}_npu_time.bin").is_file()
     )
     ranks = parse_rank_list(args.ranks, 64) if args.ranks else available
+    if args.ep_dir and not args.ranks:
+        requested = read(timer / "capture_0.json")["requested"]
+        if sorted(requested) != available:
+            raise ValueError(
+                f"Unexpected DeepEP files. Requested {requested}, found {available}"
+            )
     args.out.mkdir(parents=True, exist_ok=False)
     write_csv(args.out / "slow_ranks.csv", order)
     stats.update(
@@ -436,7 +460,11 @@ def main():
             "Input and placement matched. Independent launches, instrumented milestones only."
         )
     if args.dg_dir:
+        if stats["ep"]["clock"] != stats["pod"]["clock"]:
+            raise ValueError("Mismatched device timing methods")
         perf, errors = compare(args.ep_dir, args.dg_dir, args.bs)
+        for item in perf:
+            item["clock"] = stats["ep"]["clock"]
         write_csv(args.out / "performance.csv", perf)
         write_csv(args.out / "output_errors.csv", errors)
         stats["performance"] = perf
@@ -489,14 +517,31 @@ def main():
     write_csv(args.out / "stages.csv", stages)
     stats["status"] = "PARTIAL_COVERAGE" if missing else "SELECTED_RANKS_DECODED"
     if args.dg_dir:
+        details = export_detail(
+            args.out,
+            args.ep_dir,
+            args.dg_dir,
+            ranks,
+            args.bs,
+            stages,
+            P.DYNAMIC_NAMES[31:43],
+            write_csv,
+            stats,
+        )
+        if stats["hardware_errors"] or stats["unobserved_device_events"]:
+            stats["status"] = "PARTIAL_COVERAGE"
         (args.out / "SUMMARY.md").write_text(
-            summary_md(stats, aligned), encoding="utf8"
+            summary_md(stats, aligned) + details, encoding="utf8"
         )
     print("Missing event categories:", len(missing))
     for row in stats.get("performance", []):
         print(row)
     audit.write_text(json.dumps(stats, indent=2))
     print("Wrote", args.out)
+    if stats.get("hardware_errors") and stats["ep"]["clock"] == "NPU Event":
+        raise SystemExit(
+            "Level1 AIC/AIV data incomplete. See coverage.json and SUMMARY.md; raw device traces preserved."
+        )
 
 
 if __name__ == "__main__":

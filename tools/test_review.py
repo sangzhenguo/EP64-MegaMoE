@@ -136,7 +136,8 @@ def write_dg(folder):
     )
 
 
-def test_end_to_end(tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", ["legacy", "detail", "incomplete"])
+def test_end_to_end(tmp_path, monkeypatch, version):
     run = fixture_run(tmp_path)
     out = tmp_path / "timing"
     cmd = ["review", "--run", str(run), "--bs", "128"]
@@ -151,13 +152,34 @@ def test_end_to_end(tmp_path, monkeypatch):
     for folder in (ep, dg):
         for r in range(64):
             (folder / f"output_{r}.npy").hardlink_to(source)
+    if version != "legacy":
+        from test_hardware import profiler_fixture
+
+        for folder in (ep, dg):
+            for r in range(64):
+                path = folder / f"capture_{r}.json"
+                item = R.read(path)
+                item.update(clock="NPU Event", hardware_rounds=5 if r == 42 else 0)
+                save(path, item)
+            profiler_fixture(
+                folder / "hardware_42",
+                "bad" if version == "incomplete" and folder == dg else "valid",
+            )
     write_ep(ep / "rank_42_npu_time.bin")
     write_dg(dg)
     out = tmp_path / "compare"
     monkeypatch.setattr(
         sys, "argv", cmd + ["--out", str(out), "--ep-dir", str(ep), "--dg-dir", str(dg)]
     )
-    R.main()
+    if version == "incomplete":
+        with pytest.raises(SystemExit, match="Level1"):
+            R.main()
+        assert R.read(out / "coverage.json")["hardware_errors"][0]["engine"] == "POD"
+    else:
+        R.main()
+    if version == "detail":
+        assert R.read(out / "coverage.json")["hardware_errors"] == []
+        assert "aic_mac_ratio" in (out / "SUMMARY.md").read_text(encoding="utf8")
     assert R.read(out / "coverage.json")["slowest_rank_covered"]
     assert R.read(out / "coverage.json")["status"] == "PARTIAL_COVERAGE"
     assert R.read(out / "coverage.json")["performance"][0]["gap_us"] == 0
@@ -331,6 +353,10 @@ def test_plan_with_shared_venv(tmp_path, monkeypatch, capsys):
     lab.main()
     script = capsys.readouterr().out
     assert "source /opt/ep64-venv/bin/activate" in script and "--node-rank 0" in script
+    assert "--capture detail" in script
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--capture", "benchmark"])
+    lab.main()
+    assert "--capture benchmark" in capsys.readouterr().out
     assert not (tmp_path / "out").exists()
 
 

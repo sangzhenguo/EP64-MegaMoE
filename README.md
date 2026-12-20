@@ -76,6 +76,21 @@ python tools/lab.py inspect --suite "$SUITE" --bs 128 --dir "$OUT/bs128"
 
 ## 3　控制机采两套流水并生成报告
 
+**默认 `--capture detail` 用于定位瓶颈。** `run` 和手动 `pair` 均分开执行以下步骤。原来已通过本仓 tag32 精度检查且软件和机器未变的 SUITE 可以直接复用。本次只改 Python 采集与分析工具，已有匹配的两个 wheel 可沿用。
+
+1. 用 NPU Event 在设备上记录一次调用的起止时刻，前后各 30 轮关闭内部打点，中间两段打开内部打点检查开销。此时 Profiler 未开启。设备事件的范围可能包含启动间隙，不能与旧报告 Level0 的单个 Kernel Duration 直接混算。
+2. 对两套实现分别用 `Level1 + PipeUtilization` 采集硬件流水利用率。64 卡执行相同步骤，只有选中的卡启动 Profiler。预热后各采 5 次 MegaMoE，内部打点关闭。原始整套输出保存在 `ep/hardware_R/` 和 `pod/hardware_R/` 下，包括工具链导出的 kernel_details CSV 和原生时间线。R 为全局卡号。
+3. 退出 Profiler 后另启一次内部计时。逐核记录计算、通信、等待及汇总。12 类新增事件来自 DeepEP 内核自己的计时缓冲区。它们和第二步的硬件计数器属于不同次执行，时间轴独立。
+
+**只测性能用 `--capture benchmark`。** 已有 SUITE 后，这条命令不启动 Profiler、不分配设备打点缓冲区、不生成打点 JSON。只执行两段各 30 轮的关闭打点测试。结果见 `report/performance.csv` 和每卡 `timing_R.csv`。手动 `pair` 与 `report` 两步都需传相同选项。准备阶段仍保留原来的 Level0 验证流程，用于输入匹配、精度及初次选卡。无需每次重新 prepare。
+
+```bash
+python tools/lab.py run --hosts-file "$HOSTS_FILE" --suite "$SUITE" --bs 128 \
+  --capture benchmark --dir "$OUT/bench128" --port 29840
+```
+
+### 采集详细信息
+
 每次选择三个连续空闲端口。run 自动读取本次 tag32 的输入和原始卡位，分别启动两个 64 卡作业。两边的计时、预热及最终流水采集独立。所有卡参与打点，自动保存初测中最常落后的两卡、一张普通卡和 0、8 号卡的原始流水，重复卡号会合并。也可加 `--ranks 0,8,21,42` 固定选卡。每个 BS、每次重复使用新目录。
 
 ```bash
@@ -103,12 +118,17 @@ python tools/lab.py report --suite "$SUITE" --bs 128 --dir "$OUT/manual128"
 
 |文件|用途|
 |---|---|
-|performance.csv|查看关打点性能、两段漂移与打开打点的开销。沿用前后段差超过 P50 的 3% 或打点变化超过 20% 的复查标记。|
+|hardware.json|在 Perfetto 点击 MegaMoE，查看该次 Kernel 的原始字段、AIC 矩阵核心和 AIV 向量核心指标。每张卡和每个实现从各自第一条 Kernel 开始对齐。|
+|hardware_kernels.csv、hardware_metrics.csv|逐次原始硬件指标及各卡中位数、最小值、最大值、有效采样数。比例沿用原始单位，无标记的数值不自动乘 100。|
+|device_events.csv|逐卡核对 12 类内部事件的次数、首次开始、最后结束和单条执行线的最大累计时间。未出现标为 NOT_OBSERVED，结合实际分支判断。|
+|performance.csv|查看关闭打点时的性能、两段漂移与打开打点的开销。沿用前后段差超过 P50 的 3% 或打点变化超过 20% 的复查标记。|
 |coverage.json、output_errors.csv|查看每卡输入匹配、接口摘要、漏点、输出差异和发送行数。POD 相对误差仅供诊断，tag32 参考精度由 prepare 负责。|
 |aligned.json、alignment.csv|用本地 Perfetto 看五类事件的相邻轨道。CSV 同时列出各自的首个、中位和最后一个观测时刻。|
 |overview.json、milestones.csv|按两层矩阵乘的提交时间看算子启动、衔接、第二层提交和收尾。|
 |rank_R_local.json、stages.csv|逐核下钻原始事件，结合专家编号、返回卡号、等待原因和核内重叠判断。|
 |../logs/|若作业中断，按节点查看错误。原始数据在 ../ep 和 ../pod 下，勿混合不同重复轮次。|
+
+新增详细采集遇到丢 Kernel、缺少矩阵或向量流水占比、无效值时，分析进程返回非零并保留已生成的流水和报告。查看 `coverage.json` 的 `hardware_errors`、`unobserved_device_events` 和原始表头。旧的 Level0 数据仍可解析内部事件，会提示硬件覆盖不足。无法从旧文件恢复当时未采集的硬件计数器。
 
 若状态为 PARTIAL_COVERAGE，先查缺失优先级和真实分支，不把缺失记为零。若为 INCOMPLETE，修复异常再生成报告。离线工具检查 POD 的计时协议、入口和关键头文件，不能仅凭这些自动证明所有二进制源自指定提交，请保留 wheel 哈希。单卡本地时钟没有跨卡校准。
 

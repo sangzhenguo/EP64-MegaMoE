@@ -16,6 +16,7 @@ def main():
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--bs", type=int, required=True)
     cli.add_argument("--ranks", required=True)
+    cli.add_argument("--capture", choices=("detail", "benchmark"), default="detail")
     args = cli.parse_args()
     from importlib.resources import files
 
@@ -27,10 +28,10 @@ def main():
     from deep_ep_experimental.megamoe.ep64_match import identity
     from deep_ep_experimental.megamoe.performance import (
         aligned_forward,
-        measure_timer_pair,
     )
     from deep_ep_experimental.megamoe.reference import make_weights, quantize_input
     from deep_ep_experimental.megamoe.timer import parse_rank_list
+    from measurement import DETAIL_ROUNDS, hardware_pass, save_benchmark, time_calls
     from paired import POD_REV, check_pod_files
 
     def load(p):
@@ -61,7 +62,8 @@ def main():
             "Expected 8x8 tag32 FP8 Flash run (1 shared FP8 expert, clamp 10)"
         )
     rank, lid = int(os.environ["RANK"]), int(os.environ["LOCAL_RANK"])
-    ranks = parse_rank_list(args.ranks, 64)
+    detail = args.capture == "detail"
+    ranks = parse_rank_list(args.ranks, 64) if detail else []
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     # Reserve unique rank artifacts before any device work.
@@ -177,8 +179,12 @@ def main():
     ).npu()
     dist.all_reduce(expected)
     stats = torch.zeros(e // 64, dtype=torch.int32, device="npu")
-    timer = buf.allocate_timer(bs=bs) if is_ep else dg_timer.allocate_timer(y.device)
-    for t in (None, timer):
+    timer = None
+    if detail:
+        timer = (
+            buf.allocate_timer(bs=bs) if is_ep else dg_timer.allocate_timer(y.device)
+        )
+    for t in (None, timer) if detail else (None,):
         stats.zero_()
         call(t, stats)
         if not torch.equal(stats, expected.chunk(64)[rank]):
@@ -186,10 +192,26 @@ def main():
     for _ in range(10):
         call()
     baseline = y.clone()
-    samples = measure_timer_pair(call, timer, torch, group, out / f"profile_{rank}")
+    samples = time_calls(call, timer, torch, group, y.device, aligned_forward)
     if not torch.isfinite(y).all().item():
         raise ValueError("invalid timer-off output")
+    if is_ep and buf.last_launched_backend != "mte_optimized":
+        raise ValueError("wrong DeepEP backend")
+    if not detail:
+        save_benchmark(out, run, args.engine, rank, bs, revision, api_hash, samples)
+        dist.barrier()
+        buf.destroy()
+        dist.destroy_process_group()
+        if store is not None:
+            store.close()
+        return
+
     aligned = aligned_forward(call, torch, group, y.device)
+    hardware_pass(
+        torch_npu.profiler, torch, aligned, out / f"hardware_{rank}", rank in ranks
+    )
+    dist.barrier()
+    torch.testing.assert_close(y, baseline, rtol=0.02, atol=0.01)
     # Warm up the actual trace specialization and clear any stale timer slots.
     aligned(timer)
     torch.npu.synchronize()
@@ -230,6 +252,8 @@ def main():
             dg_timer.export_trace(values, out, rank=rank)
     report = {
         "samples": samples,
+        "clock": "NPU Event",
+        "hardware_rounds": DETAIL_ROUNDS if rank in ranks else 0,
         "diagnostic": diagnostic,
         "identity": signature,
         "engine": args.engine,
