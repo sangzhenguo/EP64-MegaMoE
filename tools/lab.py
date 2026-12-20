@@ -13,7 +13,7 @@ EP = HERE.parent / "DeepEP"
 SCRIPTS = EP / "experiments/megamoe/scripts"
 SIZES = (32, 64, 128, 256, 512, 1024)
 sys.path.insert(0, str(SCRIPTS))
-from ep64_variants import PR135, VARIANTS, trial_variants
+from ep64_variants import EXPERIMENTS, GROUPS, P0, PR135, trial_variants
 
 
 def load(path):
@@ -43,12 +43,13 @@ def select(suite, bs, variant="tag32"):
     flags = load(run / "ep64_build.json")["flags"]
     if not {"-DEP64_PAIR_TRACE=1", "-DEP64_ROUTE_TAG"}.issubset(flags):
         raise ValueError("Use tag32 from this repository")
-    wanted = {
-        "-DEP64_" + item
-        for item in VARIANTS[variant].split()
-        if item.startswith("PR135_")
-    }
-    if {flag for flag in flags if flag.startswith("-DEP64_PR135_")} != wanted:
+    wanted = {"-DEP64_" + item for item in EXPERIMENTS[variant].split() if item != "ROUTE_TAG"}
+    if {
+        flag
+        for flag in flags
+        if flag.startswith("-DEP64_")
+        and flag not in {"-DEP64_PROBE=1", "-DEP64_PAIR_TRACE=1", "-DEP64_ROUTE_TAG"}
+    } != wanted:
         raise ValueError("Candidate flags do not match the requested trial")
     import csv
 
@@ -83,9 +84,12 @@ def main():
     )
     prep.add_argument("--plan", action="store_true")
     prep.add_argument("--regression", action="store_true")
+    prep.add_argument("--experts", choices=(384, 448), default=384, type=int)
+    prep.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
+    prep.add_argument("--reverse", action="store_true", help="reverse BS order, keeping the controls first")
     prep.add_argument(
         "--variant",
-        choices=("tag32", *PR135, "pr135"),
+        choices=("tag32", *PR135, "pr135", *P0, *GROUPS),
         default="tag32",
         help="Run the tag32 control first. pr135 runs all isolated candidates.",
     )
@@ -97,8 +101,9 @@ def main():
     for mode in ("inspect", "pair", "report", "run"):
         sub = commands.add_parser(mode)
         sub.add_argument("--suite", type=Path, required=True)
-        sub.add_argument("--variant", choices=("tag32", *PR135), default="tag32")
+        sub.add_argument("--variant", choices=("tag32", *PR135, *P0), default="tag32")
         sub.add_argument("--bs", type=int, required=True, choices=SIZES)
+        sub.add_argument("--pod-ref", choices=("d488218", "5b92e13"), default="d488218")
         sub.add_argument(
             "--dir",
             type=Path,
@@ -132,30 +137,30 @@ def main():
     args = parser.parse_args()
     if args.mode == "prepare":
         if args.sizes is None:
-            args.sizes = (
-                "128,512" if args.variant == "tag32" else "32,64,128,256,512,1024"
-            )
+            args.sizes = "128,512" if args.variant == "tag32" else "32,64,128,256,512,1024"
         sizes = [int(s) for s in args.sizes.split(",")]
-        if not set(sizes).issubset(SIZES) or len(set(sizes)) != len(sizes):
-            parser.error("Use distinct BS from 32,64,128,256,512,1024")
+        allowed = range(1, 1026) if args.variant in P0 or args.variant in GROUPS else SIZES
+        if not set(sizes).issubset(allowed) or len(set(sizes)) != len(sizes):
+            parser.error("Use distinct BS values, 1..1025 for P0 or 32,64,128,256,512,1024 for other trials")
         invoke(
             SCRIPTS / "ep64.py",
             "--hosts-file",
             args.hosts_file.resolve(),
             "--variants",
             ",".join(trial_variants(args.variant)),
-            *(
-                ["--reuse-suite", args.reuse_suite.resolve()]
-                if args.reuse_suite
-                else []
-            ),
+            *(["--reuse-suite", args.reuse_suite.resolve()] if args.reuse_suite else []),
+            "--experts",
+            str(args.experts),
+            "--routing",
+            args.routing,
             "--bs",
-            args.sizes,
+            ",".join(map(str, reversed(sizes) if args.reverse else sizes)),
             *([] if args.regression else ["--flash-only"]),
             *(["--plan"] if args.plan else []),
             cwd=EP,
         )
         return
+    os.environ["EP64_POD_REF"] = args.pod_ref
     run = select(args.suite.resolve(), args.bs, args.variant)
     out = args.dir.resolve()
     common = ["--run", run, "--bs", args.bs]
@@ -224,6 +229,8 @@ def main():
                 args.port,
                 "--node-rank",
                 rank,
+                "--pod-ref",
+                args.pod_ref,
                 "--capture",
                 args.capture,
                 "--order",

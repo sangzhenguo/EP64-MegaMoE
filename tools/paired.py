@@ -1,11 +1,17 @@
 """Compare only rank-local observations. Never subtract clocks from different chips."""
 
+import hashlib
 import json
 import math
+import os
 import statistics
 from pathlib import Path
 
-POD_REV = "d488218ad678a81497a6422849d03894a1886b1c"
+POD_REFS = {
+    "d488218": "d488218ad678a81497a6422849d03894a1886b1c",
+    "5b92e13": "5b92e1354ea343784a65ec564bdd7ff173cd4ca8",
+}
+POD_REV = POD_REFS[os.environ.get("EP64_POD_REF", "d488218")]
 
 # One precise observation per category. Extra context stays on separate tracks.
 # In particular the tag32 sender quiet may be AFTER the local reduction.
@@ -59,6 +65,14 @@ CONTEXT = [
 
 
 def check_pod_files(installed):
+    if POD_REV == POD_REFS["5b92e13"]:
+        manifest = json.loads(Path(__file__).with_name("pod_5b92e13.json").read_text())
+        for rel, expected in manifest.items():
+            data = (installed / rel).read_bytes()
+            blob = b"blob " + str(len(data)).encode() + bytes(1) + data
+            if hashlib.sha1(blob).hexdigest() != expected:
+                raise ValueError(f"POD {POD_REV} source mismatch: {rel}")
+        return
     source = Path(__file__).resolve().parents[1] / "DeepGEMM-POD/deep_gemm"
     for rel in (
         "mega/timer.py",
@@ -219,7 +233,7 @@ def compare(ep, pod, bs, variant="tag32"):
     a["p95_gap_us"] = a["p95_us"] - b["p95_us"]
     for rank in range(64):
 
-        def read_output(root):
+        def read_output(root, rank=rank):
             values = np.load(root / f"output_{rank}.npy", allow_pickle=False)
             if values.dtype != np.int16 or values.shape != (bs, 5120):
                 raise ValueError(f"Bad rank {rank} BF16 output")

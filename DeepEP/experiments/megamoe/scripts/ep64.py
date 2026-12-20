@@ -15,7 +15,7 @@ import uuid
 import batch_launch
 import ep64_history
 import ep64_regression as regression
-from ep64_variants import VARIANTS, trial_variants
+from ep64_variants import EXPERIMENTS, GROUPS, P0, VARIANTS, trial_variants
 
 ROOT = Path(__file__).resolve().parents[3]
 SUITES = {
@@ -32,6 +32,7 @@ SUITES = {
     "power": "full,power_v1",
     "power_search": "full,power_v1,power_compact,power_reuse,power_batch2",
     "all": ",".join(VARIANTS),
+    **{name: ",".join(group) for name, group in GROUPS.items()},
 }
 
 
@@ -118,12 +119,19 @@ def read_case(run, bs):
         row.update(pr135_hit_ranks=hits, pr135_eligible_ranks=eligible,
                    pr135_status="CONTROL" if not eligible else "NO_HIT" if not hits else
                    "ACTIVE" if hits == eligible else "PARTIAL")
-        for field in ("retained_indices", "balanced_groups", "activation_yields", "pull_peak"):
+        for field in ("retained_indices", "balanced_groups", "activation_yields", "pull_peak",
+                      "regular_experts","direct_rows","generic_lookups","prefix_reads","slot_rows",
+                      "write_requests","merged_rows","multi_writes","early_owners","k6_cores","half_cores"):
             if field in probe[0]:
                 row[field] = (max if field=="pull_peak" else sum)(p[field] for p in probe)
     if "remote_rows" in probe[0]:
         for field in ("remote_rows", "batched_rows", "submissions", "tail_experts"):
             row[field] = sum(p[field] for p in probe)
+        if "write_requests" in row:
+            row["bytes_per_write"] = row["remote_rows"] * 10240 / max(1,row["write_requests"])
+            row["merged_pct"] = 100 * row["merged_rows"] / max(1,row["remote_rows"])
+        if "regular_experts" in row:
+            row["regular_pct"] = 100 * row["regular_experts"] / row["experts"]
         fields = ["wave_groups", "packed_route"]
         if "route_words" in probe[0]:
             fields.extend(["route_words", "reuse_indices", "batch_min"])
@@ -165,6 +173,12 @@ def read_case(run, bs):
             if any(rec["rank"] != r or rec["bs"] != bs for r, rec in enumerate(matches)):
                 raise ValueError(f"Wrong rank or size for tag32 input: {case}")
             row["input_digest"] = hashlib.sha256(json.dumps(matches, sort_keys=True).encode()).hexdigest()
+            files = [run / f"bs_{bs}/rank_{r}/bs_{bs}/post_check.json" for r in range(64)]
+            if stamp["variant"] in P0 or any(f.exists() for f in files):
+                post = [load(f) for f in files]
+                if any(x["rank"] != r or x["bs"] != bs or not x["exact"] for r,x in enumerate(post)):
+                    raise ValueError("Missing or inconsistent per-rank BF16 checks")
+                row["post_digest"] = hashlib.sha256("".join(x["output_sha256"] for x in post).encode()).hexdigest()
     return row
 
 
@@ -220,7 +234,9 @@ def read_runs(directory, jobs, policy=None, cache=None):
                     max_mixed_error=checked["max_mixed_error"],
                     accuracy_run=checked["run"],
                 )
-                if variant in ("tag32", "tag32_pull3"):
+                if row.get("post_digest",checked["digest"]) != checked["digest"]:
+                    raise ValueError(f"Timed output changed from accuracy run: {variant}, BS{bs}")
+                if variant in ("tag32", "tag32_pull3","tag32_batch2","tag32_layout"):
                     reference["timing", variant, case, bs] = row
                 if variant in ("full", "power_v1"):
                     reference[variant, case, bs] = row["p50_us"]
@@ -230,12 +246,21 @@ def read_runs(directory, jobs, policy=None, cache=None):
         if ("tag32_digest", case, bs) in reference:
             row["exact_vs_tag32"] = row["digest"] == reference["tag32_digest", case, bs]
         if "p50_us" in row and row["variant"].startswith("tag32"):
-            for base in (("tag32","tag32_pull3") if row["variant"]=="tag32_pull4" else ("tag32",)):
+            controls = ["tag32"]
+            if row["variant"]=="tag32_pull4":
+                controls.append("tag32_pull3")
+            if row["variant"] in ("tag32_k6","tag32_half","tag32_both"):
+                controls.append("tag32_batch2")
+            if row["variant"].startswith("tag32_pack"):
+                controls.append("tag32_layout")
+            for base in controls:
                 ref = reference.get(("timing",base,case,bs))
                 if ref:
                     if row.get("input_digest") != ref.get("input_digest"):
                         raise ValueError(f"Different inputs or rank placement: {base} vs {row['variant']} BS={bs}")
-                    for metric in ("p50","p95"):
+                    for metric in ("p50","p95","p99"):
+                        if metric+"_us" not in row or metric+"_us" not in ref:
+                            continue
                         delta = row[metric+"_us"] - ref[metric+"_us"]
                         row[f"{metric}_vs_{base}_us"] = delta
                         row[f"{metric}_vs_{base}_pct"] = 100 * delta / ref[metric+"_us"]
@@ -255,10 +280,39 @@ def write_trials(directory, trials):
               "accuracy", "exact_vs_tag32", "p50_us", "p95_us", "p50_vs_tag32_us", "p50_vs_tag32_pct",
               "p95_vs_tag32_us", "p95_vs_tag32_pct", "p50_vs_tag32_pull3_us", "p50_vs_tag32_pull3_pct",
               "p95_vs_tag32_pull3_pct", "off_drift_us", "timer_cost_pct", "run", "commit", "wheel_sha256")
+    fields += ("experts","routing","p99_us","p99_vs_tag32_pct","regular_experts","regular_pct","direct_rows",
+               "generic_lookups","prefix_reads","slot_rows","write_requests","bytes_per_write","merged_rows",
+               "merged_pct","multi_writes","early_owners","half_cores","k6_cores","remote_rows",
+               "p50_vs_tag32_batch2_pct","p95_vs_tag32_batch2_pct","p50_vs_tag32_layout_pct","p95_vs_tag32_layout_pct")
     with (directory / "pr135.csv").open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(trials)
+    if any(row["variant"] in P0 for row in trials):
+        (directory / "p0.csv").write_bytes((directory / "pr135.csv").read_bytes())
+        # Only publish a six-size score when all exact comparisons are present.
+        groups = {}
+        for row in trials:
+            key = (row["variant"], row["experts"], row["routing"])
+            groups.setdefault(key, []).append(row)
+        aggregate = []
+        for (name, experts, routing), records in groups.items():
+            by_size = {r["bs"]:r for r in records}
+            sizes = (32,64,128,256,512,1024)
+            if not all(bs in by_size for bs in sizes):
+                continue
+            measured = [by_size[bs] for bs in sizes]
+            if not all(r.get("accuracy") == "PASS" and r.get("exact_vs_tag32") is True and
+                       r.get("input_digest") and "p99_vs_tag32_pct" in r for r in measured):
+                continue
+            entry = {"variant":name,"experts":experts,"routing":routing,
+                     "active_sizes":[r["bs"] for r in measured if r["pr135_hit_ranks"]],
+                     "worst_p50_regression_pct":max(r["p50_vs_tag32_pct"] for r in measured)}
+            for q in ("p50","p95","p99"):
+                entry[q+"_reduction_pct"] = 100*(1-statistics.geometric_mean(
+                    1+r[q+"_vs_tag32_pct"]/100 for r in measured))
+            aggregate.append(entry)
+        (directory / "p0_summary.json").write_text(json.dumps(aggregate,indent=2,allow_nan=False))
 
 
 def report(directory, *, final=True, cache=None):
@@ -267,6 +321,8 @@ def report(directory, *, final=True, cache=None):
     if policy:
         # Never keep a stale PASS after an interrupted run or a failed recheck.
         (directory / "regression.json").write_text('{"status":"INCOMPLETE"}', encoding="utf-8")
+    if final and (directory / "p0_summary.json").exists():
+        ep64_history.write_atomic(directory / "p0_summary.json", "[]")
     if final and (directory / "power.json").exists():
         # A failed recheck must never leave a stale validated snapshot.
         ep64_history.write_atomic(directory / "power.json", '{"regression":"INCOMPLETE","rows":[]}')
@@ -303,6 +359,9 @@ def report(directory, *, final=True, cache=None):
             measurements = [r for r in rows if r["config"] != "flash" and "p50_us" in r]
             decision, details = regression.evaluate(policy, measurements)
             status = decision["status"]
+        if any(r.get("exact_vs_tag32") is not True for r in rows if r["variant"] in P0
+               and r["config"] == "flash"):
+            raise RuntimeError("No bitwise-identical tag32 control for P0")
         if any(r.get("exact_vs_tag32") is False for r in rows if r["variant"].startswith("tag32_")
                and "p50_us" in r and r["config"] == "flash"):
             raise RuntimeError("Output differs from tag32. Inspect summary.csv before using timing results.")
@@ -419,8 +478,12 @@ def main(argv=None):
     if args.report:
         return report(args.report.resolve())
     variants = (args.variants or SUITES[args.suite]).split(",")
-    if not args.hosts_file or len(set(variants)) != len(variants) or set(variants) - VARIANTS.keys():
-        parser.error("Supply --hosts-file and distinct names from " + ", ".join(VARIANTS))
+    if any(v in P0 for v in variants) and args.input != "fp8":
+        parser.error("P0 comparisons use FP8 input")
+    if any(v in P0 for v in variants) and "tag32" not in variants:
+        parser.error("Include a matched tag32 control with P0 variants")
+    if not args.hosts_file or len(set(variants)) != len(variants) or set(variants) - EXPERIMENTS.keys():
+        parser.error("Supply --hosts-file and distinct names from " + ", ".join(EXPERIMENTS))
     if args.bs is None:
         extended = any(v.startswith(("power_", "tag32_")) for v in variants)
         args.bs = "32,64,128,256,512,1024" if extended else "32,512"

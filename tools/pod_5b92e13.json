@@ -1,0 +1,14 @@
+{
+  "include/deep_gemm/comm/combine_qp_layout.hpp": "798059fe6c54a402ac598109c5b4868690071fa5",
+  "include/deep_gemm/comm/mega_moe.hpp": "d83fd6e01f99fa433b9772c86a1d760f32b2d7a2",
+  "include/deep_gemm/comm/urma.hpp": "64309b402af8b38be53697a9acb55611c26b6cf7",
+  "include/deep_gemm/dispatch_pair.hpp": "52d0dde857bdb02c04088f0165ef69c8603eacde",
+  "include/deep_gemm/layout/mega_moe.hpp": "bc94c7000ee274eea75886da1b34146f78201724",
+  "include/deep_gemm/mega_moe.hpp": "37ad38152ea1a5f6a925ec92631625af36eb85c9",
+  "include/deep_gemm/mega_moe_timer.hpp": "034790131b98d6e6e4c0e79e45c810503f907b9e",
+  "include/deep_gemm/mega_moe_timer_device.hpp": "6cb48bb1f866874e4a9baeef1268ef7e5dbee61a",
+  "include/deep_gemm/scheduler/mega_moe.hpp": "f0350eccdec151686990dd10b3cab958225b4a63",
+  "include/deep_gemm/simd/mega_moe.hpp": "a0433efa02d444d9aac457e4aeaf997d82ed2b40",
+  "mega/inference.py": "acbc682dcf5ae8cc0adb198c705258965dda926e",
+  "mega/timer.py": "7acec26ba5dad63f2567795ace89c0cf17349e6d"
+}

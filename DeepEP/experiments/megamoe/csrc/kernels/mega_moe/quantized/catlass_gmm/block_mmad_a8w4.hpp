@@ -30,6 +30,10 @@ namespace Catlass::Gemm::Block {
 
 #if (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
 
+#if defined(EP64_TRANSFER_B)
+#define DEEPEP_A5_B_HALF_EVENTS
+#endif
+
 // Based on CATLASS example 74. Only AIV0 produces the complete L1 B tile.
 template <class DispatchPolicy_, class L1TileShape_, class L0TileShape_, class ElementA_, class ElementB_,
           class ElementC_, class ElementBias_, class TileCopy_, bool PackedWeight = true,
@@ -37,6 +41,10 @@ template <class DispatchPolicy_, class L1TileShape_, class L0TileShape_, class E
               Gemm::Tile::TileMmadTla<typename DispatchPolicy_::ArchTag, ElementA_, typename TileCopy_::LayoutTagL1A>>
 struct MegaMoeOptimizedBlockMmadA8W4 {
 public:
+#if defined(EP64_TRANSFER_B)
+    bool p0HalfEnabled = false;
+    bool p0HalfUsed = false;
+#endif
     using DispatchPolicy = DispatchPolicy_;
     using ArchTag = typename DispatchPolicy::ArchTag;
     using Buffers = MegaMoeOptimizedImpl::GmmKernel::A8W4BufferPlan;
@@ -450,6 +458,14 @@ public:
             }
 
             const uint32_t bChunks = CeilDiv(nL1Actual, kPlan.bColumns);
+#if defined(DEEPEP_A5_B_HALF_EVENTS)
+            // Each routed FP4 N128 half has its own L1 slot and FULL/EMPTY pair.
+            // Do not change native shared weights, padding or partial N tiles.
+            const bool halfEvents = p0HalfEnabled && PackedWeight && mL1Actual > 0U && mL1Actual <= 32U &&
+                nL1Actual == 256U && kb == 512U && kPlan.bColumns == 128U &&
+                (kBlockActual == 5120U || kBlockActual == 2304U) && kL1Actual % MX_BASEK_FACTOR == 0U;
+            if (halfEvents) p0HalfUsed = true;
+#endif
             // Slots 0/1 and 2/3 are double-buffered even for N tails.
             // The first two B events remain reserved for MX scales.
             // The initial cross-core empty credits are drained by Vector::End.
@@ -457,6 +473,10 @@ public:
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[2U + (l1BListId >> 1U)]);
             }
             for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
+#if defined(DEEPEP_A5_B_HALF_EVENTS)
+                // Defer both FULL waits to the first MTE1 read of each half.
+                if (halfEvents) break;
+#endif
                 const uint32_t slot = (l1BListId + chunk) % L1B_STAGES;
                 const uint32_t columns = Min(kPlan.bColumns, nL1Actual - chunk * kPlan.bColumns);
                 auto paddedB = tla::MakeTensor(
@@ -514,7 +534,11 @@ public:
 
             if (mL1Actual <= 128U) {
                 MmadPairedB(tensorL1A, tensorL1MxScaleA, tensorL1MxScaleB, tensorL0C, mL1Actual, nL1Actual, kb,
-                            kL1Actual, kOffset - aStart, l0kOffset, kL1Idx == 0U, kL1Idx + 1U == kL1Loop, emitHalf);
+                            kL1Actual, kOffset - aStart, l0kOffset, kL1Idx == 0U, kL1Idx + 1U == kL1Loop, emitHalf
+#if defined(DEEPEP_A5_B_HALF_EVENTS)
+                            , halfEvents
+#endif
+                );
             } else {
                 auto tensorL1B =
                     tla::MakeTensor(l1BTensorList[l1BListId], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual),
@@ -618,6 +642,10 @@ public:
                 l1BListId = (l1BListId + 2U) % L1B_STAGES;
             } else {
                 for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
+#if defined(DEEPEP_A5_B_HALF_EVENTS)
+                    // The inner loop already released exactly bChunks credits.
+                    if (halfEvents) break;
+#endif
                     AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG +
                                                                             (l1BListId + chunk) % L1B_STAGES);
                 }
@@ -653,7 +681,11 @@ protected:
     template <class A, class SA, class SB, class C, class Emit>
     CATLASS_DEVICE void MmadPairedB(A& a, SA& sa, SB& sb, C& c, uint32_t m, uint32_t n, uint32_t bStrideK,
                                     uint32_t kActual, uint32_t aOffset, uint32_t scaleOffset, bool firstKWindow,
-                                    bool lastKWindow, Emit& emit)
+                                    bool lastKWindow, Emit& emit
+#if defined(DEEPEP_A5_B_HALF_EVENTS)
+                                    , bool halfEvents
+#endif
+    )
     {
         static_assert(!HAS_BIAS && L0A_TILE_SIZE >= 128U * 256U && L0B_TILE_SIZE >= 256U * 128U,
                       "split-N requires 32KiB operand slots and no bias");
@@ -685,7 +717,19 @@ protected:
                     ENABLE_UNIT_FLAG ? no / 128U * Buffers::SmallL0CHalfElements : c.layout()(tla::MakeCoord(0, no));
                 auto tc = tla::MakeTensor(c.data()[cOffset], tla::MakeLayoutL0C(m, nn), Arch::PositionL0C{});
                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
+#if defined(DEEPEP_A5_B_HALF_EVENTS)
+                if (halfEvents && k == 0U) {
+                    AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + bSlot);
+                }
+#endif
                 copyL1ToL0B(l0b, tb, tsb);
+#if defined(DEEPEP_A5_B_HALF_EVENTS)
+                // Return the L1 slot after its last read on the same MTE1 pipe.
+                // The current MAD consumes independent L0B storage.
+                if (halfEvents && k + kk == kActual) {
+                    AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG + bSlot);
+                }
+#endif
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
                 const bool last = lastKWindow && k + kk >= kActual;
@@ -817,6 +861,7 @@ protected:
     CopyL1ToBT copyL1ToBT;
 };
 
+#undef DEEPEP_A5_B_HALF_EVENTS
 #endif  // (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
 
 }  // namespace Catlass::Gemm::Block

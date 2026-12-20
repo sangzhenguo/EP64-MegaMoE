@@ -56,7 +56,7 @@ def main():
         or bs not in (32, 64, 128, 256, 512, 1024)
         or not launch.get("measure_timer")
         or (m["hidden"], m["intermediate_hidden"], m["num_experts"], m["num_topk"])
-        != (5120, 2304, 384, 6)
+        not in ((5120, 2304, 384, 6), (5120, 2304, 448, 6))
         or launch["routing"] != "balanced"
         or int(os.environ["WORLD_SIZE"]) != 64
         or int(os.environ["LOCAL_WORLD_SIZE"]) != 8

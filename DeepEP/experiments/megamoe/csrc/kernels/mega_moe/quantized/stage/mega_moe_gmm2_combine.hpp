@@ -32,6 +32,7 @@
 #include "../../common/mega_moe_mxfp8_utils.hpp"
 #include "../../mc2_common/quantize_functions.hpp"
 
+#include "../common/ep64_p0.hpp"
 namespace MegaMoeOptimizedImpl {
 
 using namespace AscendC;
@@ -77,7 +78,12 @@ __aicore__ inline CombineTokenRoute LoadGmCombineTokenRoute(const Params& params
 // 目标卡 combine 接收区按 (token, topk) 展开的紧凑行号。
 __aicore__ inline uint64_t GetCombineDstRowIndex(const CombineTokenRoute& route, const Params& params)
 {
-    return static_cast<uint64_t>(route.tokenIdx) * params.tilingData->topK + route.topkIdx;
+    const uint64_t flat = static_cast<uint64_t>(route.tokenIdx) * params.tilingData->topK + route.topkIdx;
+#if defined(EP64_P0_PACK)
+    if (params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && P0::Packing(*params.tilingData))
+        return P0::Destination(*params.tilingData, static_cast<uint32_t>(flat));
+#endif
+    return flat;
 }
 
 // 为 tile 内每个 token 行发送一段有效的 GMM2 tile 数据。

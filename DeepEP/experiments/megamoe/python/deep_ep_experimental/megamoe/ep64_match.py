@@ -9,7 +9,8 @@ def payload_hash(*arrays):
     digest = hashlib.sha256()
     for array in arrays:
         digest.update(f"{array.dtype}:{array.shape}:".encode())
-        digest.update(memoryview(array).cast("B"))
+        view = memoryview(array)
+        digest.update(view.cast("B") if view.c_contiguous else view.tobytes(order="C"))
     return digest.hexdigest()
 
 

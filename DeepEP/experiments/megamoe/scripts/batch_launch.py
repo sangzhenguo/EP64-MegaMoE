@@ -87,7 +87,7 @@ def make_plan(args):
         config_path = root / "experiments/megamoe/python/deep_ep_experimental/megamoe/configs" / (args.config + ".json")
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if args.ep64_variant:
-        from ep64_variants import VARIANTS
+        from ep64_variants import EXPERIMENTS as VARIANTS
 
         if args.ep64_variant not in VARIANTS or args.ep_size != 64 or args.skip_build:
             raise ValueError("Use an EP64 variant with a fresh build or an explicit matching --wheel")

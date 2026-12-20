@@ -23,6 +23,67 @@
 
 namespace MegaMoeOptimizedImpl {
 
+#if defined(EP64_TRANSFER_K6)
+// One invocation handles one token (or its current column chunk). All 128-column
+// stripes use the same six FP32 weights. Retain the existing accumulation order.
+__simd_vf__ inline void WeightedUnpermuteK6Vf(__ubuf__ bfloat16_t* inputs, __ubuf__ float* weights,
+                                             uint32_t channels)
+{
+    const auto mask16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero;
+    vector_uint32_t productSign;
+    asc_duplicate_scalar(zero, 0);
+    asc_duplicate_scalar(productSign, uint32_t{0x80000000});
+    vector_float scales[6];
+#pragma unroll
+    for (uint32_t item = 0; item < 6U; ++item) {
+        asc_loadalign_brc_postupdate(scales[item], weights, 1);
+    }
+    auto output = inputs;
+    for (uint32_t channel = 0; channel < channels; channel += 128U) {
+        auto input = inputs + channel;
+        vector_float sum0, sum1;
+        vector_bfloat16_t firstValue;
+        asc_loadalign_postupdate(firstValue, input, channels);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0), reinterpret_cast<vector_bfloat16_t&>(sum1), zero,
+                  firstValue);
+        asc_mul(sum0, sum0, scales[0], mask32);
+        asc_mul(sum1, sum1, scales[0], mask32);
+#pragma unroll
+        for (uint32_t item = 1; item < 6U; ++item) {
+            vector_bfloat16_t value;
+            vector_float low, high;
+            asc_loadalign_postupdate(value, input, channels);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(low), reinterpret_cast<vector_bfloat16_t&>(high), zero,
+                      value);
+            asc_mul(low, low, scales[item], mask32);
+            asc_mul(high, high, scales[item], mask32);
+            // Keep the post-multiply bit operation so BiSheng cannot contract
+            // the multiply and add into a single-rounding VMULA.
+            auto& lowBits = reinterpret_cast<vector_uint32_t&>(low);
+            auto& highBits = reinterpret_cast<vector_uint32_t&>(high);
+            asc_xor(lowBits, lowBits, productSign, mask32);
+            asc_xor(highBits, highBits, productSign, mask32);
+            asc_sub(sum0, sum0, low, mask32);
+            asc_sub(sum1, sum1, high, mask32);
+        }
+        vector_bfloat16_t sharedValue;
+        vector_float sharedLow, sharedHigh;
+        asc_loadalign(sharedValue, input);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sharedLow), reinterpret_cast<vector_bfloat16_t&>(sharedHigh),
+                  zero, sharedValue);
+        asc_add(sum0, sum0, sharedLow, mask32);
+        asc_add(sum1, sum1, sharedHigh, mask32);
+        vector_bfloat16_t out0, out1, packed, unused;
+        asc_float2bfloat16_rn(out0, sum0, mask32, ASC_POSITION_EVEN);
+        asc_float2bfloat16_rn(out1, sum1, mask32, ASC_POSITION_EVEN);
+        asc_deintlv(packed, unused, out0, out1);
+        asc_storealign_postupdate(output, packed, 128U, mask16);
+    }
+}
+#endif
+
 // 与原Cast/Muls/Add一致：BF16精确展开，逐项FP32乘后再加，最后仅一次BF16舍入。
 // 借鉴DeepGEMM的寄存器内归并；不能照搬其无权重sum，因为本路径尚未应用top-k权重。
 template <bool HasSharedOutput = false>

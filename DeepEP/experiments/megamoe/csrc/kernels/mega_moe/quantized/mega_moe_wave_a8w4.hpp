@@ -121,6 +121,9 @@ private:
     uint32_t submittedBatches_ = 0U;
     uint32_t batchedRows_ = 0U;
     uint32_t adjustedExperts_ = 0U;
+#if defined(EP64_P0_PACK)
+    uint32_t packRequests_ = 0U, packRows_ = 0U, packMulti_ = 0U;
+#endif
 #endif
 
     using Gmm1Config = GmmKernel::Config<true, QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
@@ -169,7 +172,7 @@ private:
         Combine,
     };
     DispatchAsyncState dispatchAsync_{};
-#if defined(EP64_FIRST_EXPERT)
+#if defined(EP64_FIRST_EXPERT) || defined(EP64_P0_FIRST)
     bool sentFirstTile_ = false;
 
     // Experiment J: expert zero starts at row zero. Use the same epoch and
@@ -181,6 +184,9 @@ private:
         if (GetSubBlockIdx() != 1U || computeReplay_) return;
         const auto* t = params_.tilingData;
         const bool compact = FlashCompactPair(t);
+#if defined(EP64_P0_FIRST)
+        if (!P0::Target(*t) || !compact || t->bs > 128U) return;
+#endif
         if (!compact && !FlashDenseCounts(t)) return;
         const uint32_t stride = compact ? CalcMteExpertCountRankStride(commonConfig_.moeExpertPerRank)
                                         : commonConfig_.moeExpertPerRank;
@@ -193,6 +199,10 @@ private:
             uint32_t word;
             do {
                 word = static_cast<uint32_t>(ReadGmByPassDCache(wire + peer * stride));
+#if defined(EP64_P0_FIRST)
+                // Do not wait for a late peer. Complete this same owner after normal count publication.
+                if ((word >> 24U) != expected) return;
+#endif
             } while ((word >> 24U) != expected);
             if (compact && tokenDispatchConfig_.bufferConfig.routeItemsPerBatch >= 512)
                 tokenDispatchScratch_.validTopkIndexTensor.SetValue(peer * stride, static_cast<int32_t>(word));
@@ -232,6 +242,9 @@ private:
     }
     uint32_t firstG1_ = 0U;
     uint32_t firstG2_ = 0U;
+#if defined(EP64_P0_COST)
+    bool costActive_ = false;
+#endif
 
     // Continue round-robin allocation across phases, including each
     // expert's M tail. FIX consumers must start from the same offset.
@@ -271,6 +284,22 @@ private:
             }
         }
         firstG2_ = (sharedTiles + groups * (commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF / GMM1_TASK_N)) % 32U;
+#if defined(EP64_P0_COST)
+        // The 5120-wide first projection has more K work per tile than
+        // the 2304-wide second projection. Assign the G2 remainder to the
+        // other end of the light G1 interval. Only rotate complete tasks.
+        if (P0::Target(*params_.tilingData) && GMM1_TASK_N == 128U && L1_TILE_N == 256U) {
+            const uint32_t remainder = (groups * 20U) % 32U;
+            const uint32_t next = EP64_P0_COST == 16 ? (firstG2_ + 16U) % 32U :
+                (firstG1_ + 32U - remainder) % 32U;
+            costActive_ = firstG2_ != next;
+            firstG2_ = next;
+#if defined(EP64_PROBE)
+            if constexpr (g_coreType == AIC) timer_.FlashProbe(2, costActive_);
+            else if (GetSubBlockIdx() == 1U) timer_.FlashProbe(9, costActive_);
+#endif
+        }
+#endif
 #if defined(EP64_PR135_BALANCE)
         // The published group count is modulo 32. A skewed expert can split
         // into two panels while another is empty. Check the real count table.
@@ -342,6 +371,9 @@ private:
 #if defined(EP64_PROBE)
             if (timer_.Enabled()) {
                 remoteRows_ += b - a;
+#if defined(EP64_P0_PACK)
+                if (!P0::Packing(*params_.tilingData))
+#endif
 #if !defined(EP64_NO_BATCH)
                 if (b - a >= batchThreshold) {
                     batchedRows_ += b - a;
@@ -354,6 +386,39 @@ private:
             // Positive remote range only. Includes descriptor preparation and all submits to this peer.
             Ep64PairScope send(&timer_, OptimizedAscendTimer::AIV_UDMA_SEND);
             send.Tag(peer, begin.expertIdx, begin.tokenIndexInExpert + (a - first), b - a);
+#endif
+#if defined(EP64_P0_PACK)
+            if (P0::Packing(*params_.tilingData)) {
+                const uint32_t limit = P0::PackLimit(EP64_P0_PACK, commonConfig_.tokenNum);
+                auto* records = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.metaInfoPtr);
+                // Never cross an expert, peer, or completed GMM2 slice. The transpose
+                // preserves each flat slot, even when the input routing is arbitrary.
+                for (uint32_t row = a; row < b;) {
+                    const auto tag = static_cast<uint32_t>(ReadGmByPassDCache(
+                        records + row * recordWords + RANK_ID));
+                    const uint32_t dstRow = P0::Destination(*params_.tilingData, tag & 0xffffU);
+                    uint32_t length = 1U;
+                    while (length < limit && row + length < b) {
+                        const auto next = static_cast<uint32_t>(ReadGmByPassDCache(
+                            records + (row + length) * recordWords + RANK_ID));
+                        if ((next >> 16U) != (tag >> 16U) ||
+                            P0::Destination(*params_.tilingData, next & 0xffffU) != dstRow + length) break;
+                        ++length;
+                    }
+                    auto src = params_.workspaceInfo.gmm2MmadResPtr + static_cast<uint64_t>(row) * bytes;
+                    auto dst = params_.peermemInfo.combineSendPtr + static_cast<uint64_t>(dstRow) * bytes;
+                    aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,FlashPutRO>(dst,src,nullptr,length*bytes,peer,0U,0U);
+#if defined(EP64_PROBE)
+                    if (timer_.Enabled()) {
+                        ++packRequests_;
+                        if (length > 1U) { packRows_ += length; ++packMulti_; }
+                    }
+#endif
+                    row += length;
+                }
+                postedPeers_ |= 1U << bank;
+                continue;
+            }
 #endif
             // One batch per destination, with at most sixteen 64-byte descriptors.
             // Reuse the staging area that the scalar route reader leaves untouched.
@@ -877,7 +942,21 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         dispatch.expertIdx = commonConfig_.moeExpertPerRank;
     }
     uint32_t dispatchGroups = LeadGroupBias();
-#if defined(EP64_FIRST_EXPERT)
+#if defined(EP64_FIRST_EXPERT) || defined(EP64_P0_FIRST)
+#if defined(EP64_P0_FIRST)
+    // AIVs may see different arrivals. All use exactly the same split and
+    // rotated owner map, including those that missed the nonblocking attempt.
+    if (!computeReplay_ && !sentFirstTile_ && P0::Target(*params_.tilingData) &&
+        FlashCompactPair(params_.tilingData) && commonConfig_.tokenNum <= 128U) {
+        const uint32_t n = static_cast<uint32_t>(tokenDispatchScratch_.cumsumInfoTensor.GetValue(63U));
+        if (n) {
+            DispatchExpertSlice<ActivationType, QuantScaleOutType, GMM1_TILE_M, false>(
+                tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
+                g_winRankAddr_, tokenDispatchScratch_, ExpertSlice{0U, 0U, n < GMM1_TILE_M ? n : GMM1_TILE_M, 0U});
+            sentFirstTile_ = true;
+        }
+    }
+#endif
     if (sentFirstTile_) {
         dispatch = PlanAivRange(dispatchGroups + 1U, dispatchGroups, dispatch).end;
     }
@@ -921,7 +1000,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     uint64_t dispatchWave = 0U;
     bool preferCombine = false;
 #if defined(EP64_PR135_ACT)
-    const bool finishFirst = !computeReplay_ && Pr135::Target(*params_.tilingData) && commonConfig_.tokenNum > 256U;
+    const bool finishFirst = !computeReplay_ &&
+#if defined(EP64_P0_ACT)
+        P0::Target(*params_.tilingData) &&
+#else
+        Pr135::Target(*params_.tilingData) &&
+#endif
+        commonConfig_.tokenNum > 256U;
     bool yieldedDispatch = false;
     uint32_t activationYields = 0U;
 #endif
@@ -1032,8 +1117,17 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         timer_.FlashProbe(4, remoteRows_);
         timer_.FlashProbe(5, batchedRows_);
         timer_.FlashProbe(6, submittedBatches_);
+#if defined(EP64_P0_SOURCE) || defined(EP64_P0_SLOTS)
+        const auto& diag = tokenDispatchScratch_;
+        timer_.FlashProbe(2, diag.prefixReads | (static_cast<int64_t>(diag.regular) << 32));
+        timer_.FlashProbe(9, diag.directRows | (static_cast<int64_t>(diag.genericLookups) << 20) |
+                              (static_cast<int64_t>(diag.slotRows) << 40));
+#endif
         // Slot 9 on AIV1 is unused by tag32 (tail probes only use AIC slot 9).
-#if defined(EP64_PR135_ROUTE_UB)
+#if defined(EP64_P0_PACK)
+        timer_.FlashProbe(9, packRequests_ | (static_cast<int64_t>(packRows_) << 20) |
+                                (static_cast<int64_t>(packMulti_) << 40));
+#elif defined(EP64_PR135_ROUTE_UB)
         timer_.FlashProbe(9, tokenDispatchScratch_.retainedReads);
 #elif defined(EP64_PR135_PULL)
         timer_.FlashProbe(9, tokenDispatchScratch_.peakRows);
@@ -1121,6 +1215,16 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     // GMM1/GMM2 交错流水只记录一次阶段入口，各 Wave 完成轮次由独立计数记录。
     exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::MOE_GMM1_ACTIVATION);
     DispatchBuffInit();
+#if defined(EP64_TRANSFER_B)
+    const bool enableHalf = !computeReplay_ && P0::Target(*params_.tilingData);
+    gmm1CatlassContext_.PipelineRef().SetHalfPolicy(enableHalf);
+    gmm2WaveContext_.PipelineRef().SetHalfPolicy(enableHalf);
+#endif
+#if defined(EP64_P0_SOURCE) || defined(EP64_P0_SLOTS)
+    tokenDispatchScratch_.p0Enabled = !computeReplay_ && P0::Target(*params_.tilingData) &&
+        UsePackedDispatchRoute(params_) && RouteRecordWords(params_) == 8U;
+    tokenDispatchScratch_.p0Observe = tokenDispatchScratch_.p0Enabled && timer_.Enabled();
+#endif
 #if defined(EP64_PR135_PULL)
     // Keep the allocation and the metadata/Combine bases unchanged. Only the
     // active ring and its modulo/event waits become three or four slots wide.
@@ -1171,7 +1275,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         }
     }
 #endif
-#if defined(EP64_FIRST_EXPERT)
+#if defined(EP64_FIRST_EXPERT) || defined(EP64_P0_FIRST)
     DispatchExpertZero();
 #endif
     uint32_t groupsMod32 = 0U;
@@ -1322,6 +1426,12 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         // AIV1 已消费最后的 GMM2 完成事件后，才回收流水的物理资源。
         if constexpr (g_coreType == AIC) Gmm2AivCompletion::DrainProducer();
         gmm1CatlassContext_.End();
+#if defined(EP64_TRANSFER_B) && defined(EP64_PROBE)
+        if constexpr (g_coreType == AIC) {
+            timer_.FlashProbe(2, gmm1CatlassContext_.PipelineRef().UsedHalfPolicy() ||
+                                 gmm2WaveContext_.PipelineRef().UsedHalfPolicy());
+        }
+#endif
         if constexpr (g_coreType == AIC) Gmm1AsyncCompletion::DrainProducer();
     }
     // Keep the 20-column Flash shared down projection behind the last
@@ -1334,6 +1444,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 #if !defined(EP64_NO_ORIGINS)
 #if defined(EP64_PR135_BALANCE)
         this->sharedDownStart_ = balanceSix_ ? firstG2_ : gmm2StartBlockIdx;
+#elif defined(EP64_P0_COST)
+        this->sharedDownStart_ = costActive_ && EP64_P0_COST == 1 ? firstG2_ : gmm2StartBlockIdx;
 #else
         this->sharedDownStart_ = gmm2StartBlockIdx;
 #endif

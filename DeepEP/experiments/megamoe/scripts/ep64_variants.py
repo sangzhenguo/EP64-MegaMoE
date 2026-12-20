@@ -63,7 +63,46 @@ VARIANTS = {
 PR135 = tuple(k for k in VARIANTS if k.startswith("tag32_"))
 
 
+P0 = {
+    "tag32_batch2": "ROUTE_TAG BATCH_MIN=2",
+    "tag32_k6": "ROUTE_TAG BATCH_MIN=2 TRANSFER_K6",
+    "tag32_half": "ROUTE_TAG BATCH_MIN=2 TRANSFER_B",
+    "tag32_both": "ROUTE_TAG BATCH_MIN=2 TRANSFER_K6 TRANSFER_B",
+    "tag32_first": "ROUTE_TAG P0_FIRST",
+    "tag32_source": "ROUTE_TAG P0_SOURCE",
+    "tag32_slots": "ROUTE_TAG P0_SLOTS",
+    "tag32_lookup": "ROUTE_TAG P0_SOURCE P0_SLOTS",
+    "tag32_cost": "ROUTE_TAG P0_COST=0",
+    "tag32_shared": "ROUTE_TAG P0_COST=1",
+    "tag32_shift16": "ROUTE_TAG P0_COST=16",
+    "tag32_layout": "ROUTE_TAG P0_PACK=1",
+    "tag32_pack2": "ROUTE_TAG P0_PACK=2",
+    "tag32_pack4": "ROUTE_TAG P0_PACK=4",
+    "tag32_pack_auto": "ROUTE_TAG P0_PACK=0",
+    "tag32_activation": "ROUTE_TAG PR135_ACT P0_ACT",
+}
+EXPERIMENTS = {**VARIANTS, **P0}
+GROUPS = {
+    "a5_transfer": ("tag32", *tuple(P0)[:4]),
+    "p0_1": ("tag32", "tag32_first"),
+    "p0_2": ("tag32", "tag32_source"),
+    "p0_3": ("tag32", "tag32_source", "tag32_slots", "tag32_lookup"),
+    "p0_4": ("tag32", "tag32_e384", "tag32_cost", "tag32_shared", "tag32_shift16"),
+    "p0_5": ("tag32", "tag32_layout", "tag32_pack2", "tag32_pack4", "tag32_pack_auto"),
+    "p0_6": ("tag32", "tag32_activation"),
+}
+GROUPS["p0"] = tuple(dict.fromkeys(v for name, group in GROUPS.items() if name.startswith("p0_") for v in group))
+
+
 def trial_variants(name):
+    if name in GROUPS:
+        return GROUPS[name]
+    if name in P0:
+        if name in ("tag32_k6", "tag32_half", "tag32_both"):
+            return ("tag32", "tag32_batch2", name)
+        if name.startswith("tag32_pack"):
+            return ("tag32", "tag32_layout", name)
+        return ("tag32", name)
     if name == "pr135":
         return ("tag32", *PR135)
     if name == "tag32":
@@ -81,7 +120,7 @@ def staged_sources(root, variant):
         yield root
         return
     root = Path(root).resolve()
-    option = VARIANTS[variant]
+    option = EXPERIMENTS[variant]
     with tempfile.TemporaryDirectory(prefix="deepep-ep64-") as tmp:
         stage = Path(tmp) / "src"
         top = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=root, text=True).strip())

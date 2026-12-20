@@ -29,7 +29,72 @@ def decode(words, variant, bs, *, flash_shape=True, experts=384):
         raw = [int(row[9]) for row in owners]
         if min(raw) < 0:
             raise RuntimeError("Negative PR135 diagnostic")
-        if variant == "tag32_e384":
+        targets = flash_shape and experts in (384, 448) and 0 < bs <= 1024
+        if variant in ("tag32_source", "tag32_slots", "tag32_lookup"):
+            mask = (1 << 20) - 1
+            direct = sum(x & mask for x in raw)
+            generic = sum((x >> 20) & mask for x in raw)
+            slots = sum(x >> 40 for x in raw)
+            reads = [int(row[2]) for row in owners]
+            rules = [v >> 32 for v in reads]
+            if len(set(rules)) != 1 or max(rules) > experts // 64:
+                raise RuntimeError("source mode disagreement between owners")
+            extra.update(
+                direct_rows=direct,
+                generic_lookups=generic,
+                slot_rows=slots,
+                regular_experts=rules[0],
+                prefix_reads=sum(v & 0xFFFFFFFF for v in reads),
+                pr135_hit=bool(direct or slots),
+            )
+        elif variant in ("tag32_layout", "tag32_pack2", "tag32_pack4", "tag32_pack_auto"):
+            mask = (1 << 20) - 1
+            requests = sum(x & mask for x in raw)
+            merged = sum((x >> 20) & mask for x in raw)
+            multi = sum(x >> 40 for x in raw)
+            remote = sum(int(r[4]) for r in owners)
+            targets = targets and 128 <= bs <= 512
+            limit = {"tag32_layout": 1, "tag32_pack2": 2, "tag32_pack4": 4}.get(
+                variant, 2 if bs <= 128 else 4
+            )
+            if (
+                targets
+                and expected == 2
+                and (
+                    requests + merged - multi != remote
+                    or not (0 <= multi <= requests and multi * 2 <= merged <= multi * limit)
+                )
+            ):
+                raise RuntimeError("invalid multi-row transfer ledger")
+            extra.update(
+                write_requests=requests if targets else remote,
+                merged_rows=merged,
+                multi_writes=multi,
+                pr135_hit=bool(requests if limit == 1 else multi),
+            )
+        elif variant == "tag32_first":
+            targets = targets and bs <= 128
+            extra.update(
+                early_owners=sum(int(r[2]) > 0 for r in owners), pr135_hit=any(int(r[2]) for r in owners)
+            )
+        elif variant in ("tag32_batch2", "tag32_k6", "tag32_half", "tag32_both"):
+            k6 = sum(int(r[9]) for r in words[1::3] + words[2::3])
+            half = sum(int(r[2]) for r in words[::3])
+            threshold = all((int(r[11]) & 255) == 2 for r in owners)
+            if targets and expected == 2 and not threshold:
+                raise RuntimeError("missing two-row threshold")
+            hit = {
+                "tag32_k6": k6,
+                "tag32_half": half,
+                "tag32_both": k6 and half,
+                "tag32_batch2": targets and threshold and expected == 2 and any(int(r[5]) for r in owners),
+            }
+            extra.update(k6_cores=k6, half_cores=half, pr135_hit=bool(hit[variant]))
+        elif variant in ("tag32_cost", "tag32_shared", "tag32_shift16"):
+            if raw != [int(r[2]) for r in words[::3]]:
+                raise RuntimeError("GMM2 origins disagree")
+            extra.update(balanced_groups=sum(raw), pr135_hit=any(raw))
+        elif variant == "tag32_e384":
             cube = [int(row[2]) for row in words[0::3]]
             if cube != raw or len(set(raw)) != 1 or raw[0] not in (0, 1):
                 raise RuntimeError("GMM2 compute/completion ownership mismatch")
@@ -41,14 +106,16 @@ def decode(words, variant, bs, *, flash_shape=True, experts=384):
             extra.update(pull_peak=max(raw), pr135_hit=max(raw) == depth)
         elif variant == "tag32_route_ub":
             extra.update(retained_indices=sum(raw), pr135_hit=any(raw))
-        elif variant == "tag32_act_first":
+        elif variant in ("tag32_act_first", "tag32_activation"):
             extra.update(activation_yields=sum(raw), pr135_hit=any(raw))
         else:
             raise ValueError(f"Unknown PR135 variant {variant}")
-        target = flash_shape and experts == 384 and 0 < bs <= 1024
-        if variant in ("tag32_e384","tag32_route_ub"):
+        target = targets
+        if variant in ("tag32_pull3", "tag32_pull4", "tag32_act_first", "tag32_e384", "tag32_route_ub"):
+            target = target and experts == 384
+        if variant in ("tag32_e384", "tag32_route_ub"):
             target = target and bs <= 256
-        if variant == "tag32_act_first":
+        if variant in ("tag32_act_first", "tag32_activation"):
             target = target and bs > 256
         if not target and extra["pr135_hit"]:
             raise RuntimeError("PR135 policy changed a control shape")
@@ -72,12 +139,14 @@ def decode(words, variant, bs, *, flash_shape=True, experts=384):
         tail = {int(row[9]) for row in words[0::3]}
         if len(tail) != 1 or not 0 <= batches <= batched <= remote:
             raise RuntimeError("Inconsistent producer slots or send counters")
+        # With payload packing the number of submitted descriptors equals
+        # the number of writes. Do not report the original row count here.
         extra.update(
             wave_groups=groups,
             packed_route=tag,
             remote_rows=remote,
             batched_rows=batched,
-            submissions=remote - batched + batches,
+            submissions=extra.get("write_requests", remote - batched + batches),
             tail_experts=tail.pop(),
         )
     if len(words[0]) == 12:
@@ -103,7 +172,11 @@ def decode(words, variant, bs, *, flash_shape=True, experts=384):
         **extra,
         transport="udma" if expected == 2 else "mte",
         early_tokens=sum(int(row[1]).bit_count() for row in words),
-        first_expert_rows=max(int(row[2]) for row in owners),
+        first_expert_rows=(
+            0
+            if variant in ("tag32_source", "tag32_slots", "tag32_lookup")
+            else max(int(row[2]) for row in owners)
+        ),
         batching_cores=sum(int(row[3]) for row in owners),
     )
 
@@ -112,7 +185,9 @@ def verify_remote_rows(peers):
     expected = sum(p["expected_remote_rows"] for p in peers)
     actual = sum(p["remote_rows"] for p in peers)
     if actual != expected:
-        raise RuntimeError(f"Remote return rows disagree with input routing: expected {expected}, got {actual}")
+        raise RuntimeError(
+            f"Remote return rows disagree with input routing: expected {expected}, got {actual}"
+        )
 
 
 def check_run(variant, buffer, bs, call, group, rank, case, model, ids):

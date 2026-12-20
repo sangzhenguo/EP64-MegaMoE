@@ -273,6 +273,8 @@ def run(args, config, group):
         case = rank_dir / f"bs_{bs}"
         case.mkdir()
         x, ids, weights = inputs(config, rank, bs, args.routing, world=world)
+        if args.routing == "skewed":
+            ids, weights = ids.copy(order="C"), weights.copy(order="C")
         if args.input == "bf16":
             activation = torch.from_numpy(x).to(device="npu", dtype=torch.bfloat16)
         else:
@@ -346,8 +348,14 @@ def run(args, config, group):
             stats = torch.full((model["num_experts"] // world,), 7, dtype=torch.int32, device="npu")
             call(stats=stats)
             counts = stats - 7
+            check_exact = bool(variant and variant.startswith("tag32"))
+            first = result.clone() if check_exact else None
             call(stats=stats)  # 非零初值和重复累加，验证公开接口而非内部 forward。
             torch.npu.synchronize()
+            if check_exact:
+                equal = torch.equal(first.view(torch.int16), result.view(torch.int16))
+                collective_check(group, f"repeated BF16 BS={bs}", None if equal else "changed output")
+                del first
             reports = accuracy(
                 config,
                 rank,
@@ -387,6 +395,17 @@ def run(args, config, group):
                 error = str(failure)
             collective_check(group, f"paired timer output BS={bs}", error)
             blocks = measure_timer_pair(call, timer, torch, torch.distributed.group.WORLD, case / "paired-profiler")
+            if variant and variant.startswith("tag32"):
+                # No copies inside the timed loop. Verify the final result before
+                # making a separate fresh call into a poisoned output buffer.
+                exact = torch.equal(result.view(torch.int16), baseline.view(torch.int16))
+                result.fill_(float("nan"))
+                call()
+                exact = exact and torch.equal(result.view(torch.int16), baseline.view(torch.int16))
+                collective_check(group, f"post timing BF16 BS={bs}", None if exact else "changed output")
+                check = {"rank":rank, "bs":bs, "exact":exact,
+                         "output_sha256":hashlib.sha256(result.float().cpu().numpy().tobytes()).hexdigest()}
+                (case / "post_check.json").write_text(json.dumps(check), encoding="utf-8")
             (case / "timer_samples.json").write_text(json.dumps(blocks), encoding="utf-8")
             ranks = group.all_gather(blocks, f"paired timer samples BS={bs}")
             if rank == 0:

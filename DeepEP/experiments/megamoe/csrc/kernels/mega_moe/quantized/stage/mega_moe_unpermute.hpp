@@ -15,7 +15,11 @@
 #include "../../common/mega_moe_mxfp8_utils.hpp"
 #include "../common/mega_moe_utils.hpp"
 #include "../common/ascend_timer_v2_device.hpp"
+#if defined(EP64_TRANSFER_K6)
+#include "../common/ep64_pipeline.hpp"
+#endif
 #include "mega_moe_unpermute_fused.hpp"
+#include "../common/ep64_p0.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -116,6 +120,10 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
         LocalTensor<float> dataInFp32 =
             scratch.dataResFp32Tensor[(inputBufferIdx + 1) * bufferConfig.fp32SlotElementCount];
         uint64_t expertInputIndex = static_cast<uint64_t>(tokenIdx) * common.topK + expertIdx;
+#if defined(EP64_P0_PACK)
+        if (params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && P0::Packing(*params.tilingData))
+            expertInputIndex = P0::Destination(*params.tilingData, static_cast<uint32_t>(expertInputIndex));
+#endif
         LoadMoeExpertInput<CombineMode>(context, common, scratch, expandedX, expertInputIndex, event, dataInBf16,
                                         dataInFp32);
         SetFlag<HardEvent::S_V>(event);
@@ -300,6 +308,11 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
         return false;
     }
     const uint32_t slotElements = rowsPerToken * chunk;
+#if defined(EP64_TRANSFER_K6)
+    const bool registerK6 = HasSharedOutput && common.topK == 6U &&
+        params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
+        FlashPipeline::Matches(*params.tilingData) && params.tilingData->topkWeightsPrefetch == 0U;
+#endif
     LocalTensor<bfloat16_t> packed(TPosition::VECCALC, 0U, 2U * slotElements);
     GlobalTensor<bfloat16_t> sharedResult;
     uint32_t lastSharedGroup = ~uint32_t{0};
@@ -338,6 +351,24 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                 const auto event = static_cast<TEventID>(slot);
                 auto tile = packed[slot * slotElements];
                 WaitFlag<HardEvent::MTE3_MTE2>(event);
+#if defined(EP64_P0_PACK)
+                if (params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
+                    P0::Packing(*params.tilingData)) {
+                    // For complete 384-wide cycles the six input rows have a constant pitch.
+                    const uint32_t flat = static_cast<uint32_t>(token * 6U);
+                    if (common.moeExpertPerRank == 6U && common.tokenNum % 64U == 0U) {
+                        const uint32_t pitch = common.tokenNum / 64U * common.tokenHiddenDim;
+                        const uint32_t dst = P0::Destination(*params.tilingData, flat);
+                        DataCopyPad(tile, input[dst * common.tokenHiddenDim + channel],
+                            {6U, columns * 2U, (pitch - columns) * 2U, 0U, 0U}, {false, 0U, 0U, 0U});
+                    } else {
+                        for (uint32_t k = 0; k < 6U; ++k) {
+                            const uint32_t dst = P0::Destination(*params.tilingData, flat + k);
+                            DataCopy(tile[k * columns], input[dst * common.tokenHiddenDim + channel], columns);
+                        }
+                    }
+                } else
+#endif
                 DataCopyPad(
                     tile, input[token * common.topK * common.tokenHiddenDim + channel],
                     {static_cast<uint16_t>(common.topK), columns * 2U, (common.tokenHiddenDim - columns) * 2U, 0U, 0U},
@@ -349,10 +380,23 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                 }
                 SetFlag<HardEvent::MTE2_V>(event);
                 WaitFlag<HardEvent::MTE2_V>(event);
-                WeightedUnpermuteVf<HasSharedOutput>(
-                    reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr()),
-                    reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + local * common.topK,
-                    common.topK, columns);
+#if defined(EP64_TRANSFER_K6)
+                if (registerK6) {
+#if defined(EP64_PAIR_TRACE) && defined(EP64_PROBE)
+                    if (pairTimer && sequence == 1U) pairTimer->FlashProbe(9, 1);
+#endif
+                    WeightedUnpermuteK6Vf(
+                        reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr()),
+                        reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + local * common.topK,
+                        columns);
+                } else
+#endif
+                {
+                    WeightedUnpermuteVf<HasSharedOutput>(
+                        reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr()),
+                        reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + local * common.topK,
+                        common.topK, columns);
+                }
                 SetFlag<HardEvent::V_MTE3>(event);
                 WaitFlag<HardEvent::V_MTE3>(event);
                 DataCopy(output[token * common.tokenHiddenDim + channel], tile, columns);

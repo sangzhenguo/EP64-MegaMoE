@@ -180,6 +180,17 @@ class A8W4MatmulPipeline {
     }
 
 public:
+#if defined(EP64_TRANSFER_B)
+    __aicore__ inline void SetHalfPolicy(bool enabled)
+    {
+        if constexpr (g_coreType == AscendC::AIC) block_.p0HalfEnabled = enabled;
+    }
+    __aicore__ inline bool UsedHalfPolicy() const
+    {
+        if constexpr (g_coreType == AscendC::AIC) return block_.p0HalfUsed;
+        return false;
+    }
+#endif
     template <class NextConfig, bool NextGmm2, bool NextAivWriteback>
     __aicore__ inline void HandoffTo(A8W4MatmulPipeline<NextConfig, NextGmm2, NextAivWriteback>& next)
     {

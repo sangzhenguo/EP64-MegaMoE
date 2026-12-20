@@ -140,6 +140,7 @@ def benchmark_report(run, bs, out):
         rows.append(
             {
                 "engine": engine,
+                "revision": revision,
                 "bs": bs,
                 "variant": variant,
                 "clock": "NPU Event",

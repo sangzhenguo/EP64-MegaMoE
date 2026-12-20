@@ -1,13 +1,13 @@
 # EP64 MegaMoE · DeepEP tag32 对照 DeepGEMM-POD
 
-**本分支优先阅读 [PR #135 单项测试说明](docs/pr135.md)。** 在已配置的集群执行 `python tools/lab.py prepare --hosts-file "$HOSTS_FILE" --variant pr135` 可同时安排原始 tag32、四项独立优化和三级拉取对照。结果见每次套件下的 `pr135.csv`。以下克隆命令已指定实验分支。
+**本分支先读 [P0 逐项验证说明](docs/ep64-p0.md)。** 用 `python tools/lab.py prepare --hosts-file "$HOSTS_FILE" --variant p0_2 --plan` 预览来源卡直接寻址的独立对照。将 `p0_2` 换成 `p0_1` 到 `p0_6` 可分组验证。原 [PR135 实验](docs/pr135.md) 也保留在本分支。
 
 目标是在相同 EP64 输入、卡位和软件环境下，缩短 **DeepEP tag32** 与 **DeepGEMM-POD** 的整算子时间差。第一轮采 BS128 和 BS512，分别观察小批量启动与大批量回传。这里的 BS 是每卡输入行数。最终复测 32、64、128、256、512、1024 六档。
 
 |代码|固定来源|用途|
 |---|---|---|
 |[DeepEP](DeepEP/experiments/megamoe)|[perf/ep64-wave-pipeline · 57baf41](https://github.com/sangzhenguo/DeepEP/tree/57baf41bb5ae4a47e7a5142557dc2234e7c8cfff)|构建 `tag32`，将返回卡号与行位置编码到一个 32 位整数。本仓另加 12 类设备事件。|
-|[DeepGEMM-POD](DeepGEMM-POD/)|[develop/main · d488218](https://github.com/baimangmang3/DeepGEMM-Ascend-public/tree/d488218ad678a81497a6422849d03894a1886b1c)|唯一性能目标，保留原生 v11 计时和低时延发送实现。|
+|[DeepGEMM-POD](DeepGEMM-POD/)|[develop/main · d488218](https://github.com/baimangmang3/DeepGEMM-Ascend-public/tree/d488218ad678a81497a6422849d03894a1886b1c)|默认历史对照，保留原生 v11 计时和低时延发送实现。|
 |[DeepEP 回归输入](baselines/DeepEP-b4adf14/)|[DeepEP · b4adf14](https://github.com/sangzhenguo/DeepEP/tree/b4adf14e8e5195a57b354c177830bd8cba8c5174/experiments/megamoe)|只给 DeepEP 原有用例提供历史内核与接口，避免依赖旧仓库 Git 历史。|
 
 新实验请从本页的 [tools/lab.py](tools/lab.py) 进入。子目录保留来源仓库的历史文档和其他实验脚本。不要用旧 full 套件、旧 wheel 或旧打点文件代替本仓的 tag32。两个源码目录按各自 [DeepEP](DeepEP/LICENSE) 和 [POD](DeepGEMM-POD/LICENSE) 及文件内第三方许可保留原始声明。
@@ -20,7 +20,7 @@
 
 ```bash
 set -e
-git clone --branch perf/ep64-tag32-pr135 https://github.com/sangzhenguo/EP64-MegaMoE.git
+git clone --branch perf/ep64-tag32-optimization https://github.com/sangzhenguo/EP64-MegaMoE.git
 cd EP64-MegaMoE
 export LAB="$PWD"
 git submodule update --init --recursive -- DeepEP/third-party/shmem DeepEP/third-party/catlass \

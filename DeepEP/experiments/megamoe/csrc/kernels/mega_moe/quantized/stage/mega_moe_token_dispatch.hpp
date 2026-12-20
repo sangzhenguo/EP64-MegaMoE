@@ -26,6 +26,7 @@
 #include "../common/ep64_pr135.hpp"
 #include "../common/strided_row_owner.hpp"
 
+#include "../common/ep64_p0.hpp"
 namespace MegaMoeOptimizedImpl {
 
 using namespace AscendC;
@@ -48,6 +49,12 @@ struct TokenDispatchConfig {
 
 template <typename ActivationType>
 struct TokenDispatchScratch {
+#if defined(EP64_P0_SOURCE) || defined(EP64_P0_SLOTS)
+    uint32_t modes[7]{};
+    bool p0Enabled = false, p0Observe = false;
+    uint32_t directRows = 0, genericLookups = 0, slotRows = 0, regular = 0;
+    mutable uint32_t prefixReads = 0;
+#endif
     PeerRowLimitsCache peerRowLimitsCache{};  // 标量对象状态；与可复用的 UB Tensor 内容分离。
     GlobalTensor<int32_t> expertRevNumsGlobalTensor;
     GlobalTensor<int32_t> cumsumInfoGlobalTensor;
@@ -473,6 +480,9 @@ __aicore__ inline uint32_t FindDispatchSourceRank(const MoeStageCommonConfig& co
     uint32_t searchBegin = expertRankBegin;
     uint32_t searchEnd = expertRankBegin + common.worldSize;
     while (searchBegin < searchEnd) {
+#if defined(EP64_P0_SOURCE) || defined(EP64_P0_SLOTS)
+        if (scratch.p0Observe) ++scratch.prefixReads;
+#endif
         uint32_t middle = searchBegin + (searchEnd - searchBegin) / 2U;
         uint32_t rankGlobalRowEnd = static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(middle));
         if (rankGlobalRowEnd <= globalRowIdx) {
@@ -499,6 +509,56 @@ __aicore__ inline void DispatchOwnedExpertRows(const TokenDispatchConfig& contex
     uint32_t coreGlobalRowBegin = coreRange.expertGlobalRowBegin + coreRange.localExpertRowBegin;
     uint32_t coreGlobalRowEnd = coreRange.expertGlobalRowBegin + coreRange.localExpertRowEnd;
     // prefix 单调递增，二分找到与本核首行相交的第一个 source rank，避免从 rank 0 线性扫描。
+#if defined(EP64_P0_SOURCE) || defined(EP64_P0_SLOTS)
+    const uint32_t mode = scratch.p0Enabled ? scratch.modes[localExpertId] : 0U;
+    bool indexed = mode != 0U;
+#if defined(EP64_P0_SLOTS)
+    indexed = scratch.p0Enabled;
+    if (indexed && mode == 0U) {
+        // Each producer publishes its persistent block flag before any AIV
+        // reaches this consumer. This is a one-way dependency, not a barrier.
+        auto* flags = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr);
+        WaitUntilGmFlagIsNonZero(flags + localExpertId * INT_CACHELINE);
+    }
+#endif
+    if (indexed) {
+        DispatchRouteBatch empty{};
+        DispatchCopyProgress local{};
+        DispatchCopyProgress& progress = async ? async->progress : local;
+        uint32_t dst = coreGlobalRowBegin;
+        while (dst < coreGlobalRowEnd) {
+            const uint32_t row = dst - coreRange.expertGlobalRowBegin;
+            uint32_t peer = 0U, ordinal = 0U, left = 0U;
+            if (mode) {
+                peer = P0::Peer(mode, row);
+                ordinal = P0::Ordinal(mode, row);
+                left = mode >= 6U ? 1U : (1U << (mode - 1U)) - ordinal;
+            }
+#if defined(EP64_P0_SLOTS)
+            else {
+                auto* table = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr);
+                const uint32_t entry = ReadGmByPassDCache(table + 8ULL * dst + 7U);
+                peer = entry & 63U;
+                ordinal = (entry >> 6U) & 1023U;
+                left = entry >> 16U;
+            }
+#endif
+            const uint32_t n = left < coreGlobalRowEnd - dst ? left : coreGlobalRowEnd - dst;
+            const uint64_t offset = (localExpertId * 64ULL + peer) * context.routeIndexAlignSize + ordinal * 4U;
+            IssuePeerTokenCopies<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+                context, params, winRankAddr, scratch, dst, peer, offset, n, progress);
+            if (scratch.p0Observe) {
+                if (mode) scratch.directRows += n;
+                else scratch.slotRows += n;
+            }
+            dst += n;
+        }
+        FinishDispatchOwnedRows<ActivationType, QuantScaleType, PipelineTileM, TopkWeightsPrefetch>(
+            context, syncLayout, params, winRankAddr, scratch, localExpertId, coreRange, empty, progress, async);
+        return;
+    }
+    if (scratch.p0Observe) ++scratch.genericLookups;
+#endif
     uint32_t sourceRankIdx = FindDispatchSourceRank(common, scratch, localExpertId, coreGlobalRowBegin);
     if (FlashCompactPair(params.tilingData) && async == nullptr) {
         // Each local owner has a single clipped contiguous interval.
@@ -507,10 +567,16 @@ __aicore__ inline void DispatchOwnedExpertRows(const TokenDispatchConfig& contex
         DispatchCopyProgress rows{};
         uint32_t dst = coreGlobalRowBegin;
         const uint32_t first = localExpertId * 64U;
+#if defined(EP64_P0_SOURCE) || defined(EP64_P0_SLOTS)
+        if (scratch.p0Observe && first + sourceRankIdx != 0U) ++scratch.prefixReads;
+#endif
         uint32_t before = first + sourceRankIdx == 0U ? 0U :
             static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(first + sourceRankIdx - 1U));
         for (; dst < coreGlobalRowEnd && sourceRankIdx < 64U; ++sourceRankIdx) {
             const uint32_t slot = first + sourceRankIdx;
+#if defined(EP64_P0_SOURCE) || defined(EP64_P0_SLOTS)
+            if (scratch.p0Observe) ++scratch.prefixReads;
+#endif
             const uint32_t after = static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(slot));
             if (after > dst) {
                 const uint32_t stop = after < coreGlobalRowEnd ? after : coreGlobalRowEnd;
@@ -536,6 +602,9 @@ __aicore__ inline void DispatchOwnedExpertRows(const TokenDispatchConfig& contex
 
     while (sourceRankIdx < common.worldSize) {
         uint32_t prefixIndex = localExpertId * common.worldSize + sourceRankIdx;
+#if defined(EP64_P0_SOURCE) || defined(EP64_P0_SLOTS)
+        if (scratch.p0Observe) scratch.prefixReads += prefixIndex ? 2U : 1U;
+#endif
         uint32_t rankGlobalRowEnd = static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(prefixIndex));
         uint32_t rankGlobalRowBegin =
             prefixIndex == 0U ? 0U : static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(prefixIndex - 1U));
@@ -936,6 +1005,53 @@ __aicore__ inline int32_t PrepareMoeExpertTokenCountTable(const MoeStageCommonCo
     ComputeExpertCountTables(scratch.cumsumInfoTensor, scratch.expertTokenNumsOutTensor, common.moeExpertPerRank,
                              common.worldSize, params.tilingData->maxOutputSize);
     SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
+#if defined(EP64_P0_SOURCE) || defined(EP64_P0_SLOTS)
+    if constexpr (PublishOccupancy) {
+        if (scratch.p0Enabled) {
+            // Publish exactly one copy of the lookup table. Word 7 is unused
+            // in the eight-word tag32 record. Never access the one-word layout.
+            uint32_t previous = 0U;
+            for (uint32_t e = 0; e < common.moeExpertPerRank; ++e) {
+                const uint32_t base = previous;
+                uint32_t first = 0, different = 0, evenBad = 0, oddBad = 0;
+#if defined(EP64_P0_SOURCE)
+                for (uint32_t peer = 0; peer < 64U; ++peer) {
+                    const uint32_t end = scratch.cumsumInfoTensor.GetValue(e * 64U + peer);
+                    const uint32_t n = end - previous;
+                    if (peer == 0U) first = n;
+                    different |= n ^ first;
+                    evenBad |= n ^ (1U - (peer & 1U));
+                    oddBad |= n ^ (peer & 1U);
+                    previous = end;
+                }
+                scratch.modes[e] = P0::Classify(first, different, evenBad, oddBad);
+                if (scratch.p0Observe) {
+                    scratch.prefixReads += 64U;
+                    scratch.regular += scratch.modes[e] != 0U;
+                }
+#else
+                previous = scratch.cumsumInfoTensor.GetValue(e * 64U + 63U);
+                if (scratch.p0Observe) ++scratch.prefixReads;
+#endif
+#if defined(EP64_P0_SLOTS)
+                if (countWorkspace.blockIdx == e && scratch.modes[e] == 0U) {
+                    auto* table = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr);
+                    uint32_t begin = base;
+                    for (uint32_t peer = 0; peer < 64U; ++peer) {
+                        const uint32_t end = scratch.cumsumInfoTensor.GetValue(e * 64U + peer);
+                        for (uint32_t r = begin; r < end && r < params.tilingData->maxOutputSize; ++r)
+                            WriteGmByPassDCache(table + 8ULL * r + 7U,
+                                static_cast<int32_t>(P0::Slot(peer, r - begin, end - r)));
+                        begin = end;
+                    }
+                    if (scratch.p0Observe) scratch.prefixReads += 64U;
+                    asc_sync_data_barrier(DSB_DDR);
+                }
+#endif
+            }
+        }
+    }
+#endif
     uint64_t countOffset = GetExpertCountWorkspaceOffset(countWorkspace, common.moeExpertPerRank, 0U, true);
     SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID2>();
     DataCopyPad(scratch.expertRevNumsGlobalTensor[countOffset], scratch.expertTokenNumsOutTensor,
