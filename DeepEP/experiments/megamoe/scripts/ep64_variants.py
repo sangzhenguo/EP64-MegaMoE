@@ -41,6 +41,11 @@ VARIANTS = {
     "early_reduce": "EARLY_REDUCE",
     "first_expert": "FIRST_EXPERT",
     "tag32": "ROUTE_TAG",
+    "tag32_route_ub": "ROUTE_TAG PR135_ROUTE_UB",
+    "tag32_pull3": "ROUTE_TAG PR135_PULL=3",
+    "tag32_pull4": "ROUTE_TAG PR135_PULL=4",
+    "tag32_e384": "ROUTE_TAG PR135_BALANCE",
+    "tag32_act_first": "ROUTE_TAG PR135_ACT",
     "wave2": "WAVE_GROUPS=2",
     "wave3": "WAVE_GROUPS=3",
     "wave2_tag": "WAVE_GROUPS=2 ROUTE_TAG",
@@ -53,6 +58,21 @@ VARIANTS = {
     "power_reuse": "POWER_V1 REUSE_INDICES",
     "power_batch2": "POWER_V1 POWER_BATCH2",
 }
+
+
+PR135 = tuple(k for k in VARIANTS if k.startswith("tag32_"))
+
+
+def trial_variants(name):
+    if name == "pr135":
+        return ("tag32", *PR135)
+    if name == "tag32":
+        return (name,)
+    if name not in PR135:
+        raise ValueError(f"Unknown tag32 candidate: {name}")
+    if name == "tag32_pull4":
+        return ("tag32", "tag32_pull3", name)
+    return ("tag32", name)
 
 
 @contextmanager
@@ -89,7 +109,7 @@ def staged_sources(root, variant):
             shutil.copy2(pinned / "api.py", path / "python/deep_ep_experimental/megamoe/api.py")
         else:
             flags = ["-DEP64_PROBE=1"]
-            if variant == "tag32":
+            if variant == "tag32" or variant.startswith("tag32_"):
                 flags.append("-DEP64_PAIR_TRACE=1")
             if option:
                 flags.extend("-DEP64_" + flag for flag in option.split())

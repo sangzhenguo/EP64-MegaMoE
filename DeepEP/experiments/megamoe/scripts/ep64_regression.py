@@ -68,7 +68,8 @@ def evaluate(policy, rows):
         if variant == "upstream":
             continue
         # Never let an improvement on one shape hide a slowdown on another.
-        for baseline in ("upstream", "full"):
+        baselines = ("upstream", "full", "tag32") if variant.startswith("tag32_") else ("upstream", "full")
+        for baseline in baselines:
             if baseline == variant or baseline not in variants:
                 continue
             hits = severe = 0

@@ -1,5 +1,7 @@
 # EP64 MegaMoE · DeepEP tag32 对照 DeepGEMM-POD
 
+**本分支优先阅读 [PR #135 单项测试说明](docs/pr135.md)。** 在已配置的集群执行 `python tools/lab.py prepare --hosts-file "$HOSTS_FILE" --variant pr135` 可同时安排原始 tag32、四项独立优化和三级拉取对照。结果见每次套件下的 `pr135.csv`。以下克隆命令已指定实验分支。
+
 目标是在相同 EP64 输入、卡位和软件环境下，缩短 **DeepEP tag32** 与 **DeepGEMM-POD** 的整算子时间差。第一轮采 BS128 和 BS512，分别观察小批量启动与大批量回传。这里的 BS 是每卡输入行数。最终复测 32、64、128、256、512、1024 六档。
 
 |代码|固定来源|用途|
@@ -18,7 +20,7 @@
 
 ```bash
 set -e
-git clone https://github.com/sangzhenguo/EP64-MegaMoE.git
+git clone --branch perf/ep64-tag32-pr135 https://github.com/sangzhenguo/EP64-MegaMoE.git
 cd EP64-MegaMoE
 export LAB="$PWD"
 git submodule update --init --recursive -- DeepEP/third-party/shmem DeepEP/third-party/catlass \

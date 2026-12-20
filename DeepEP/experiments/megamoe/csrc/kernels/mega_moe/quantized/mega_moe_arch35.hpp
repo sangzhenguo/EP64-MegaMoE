@@ -396,16 +396,29 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
     }
 
     const uint32_t combineSlots = Aiv1AsyncEvents::CombineSlots;
+    uint32_t routeWords = bufferConfig.routeItemsPerBatch;
+#if defined(EP64_PR135_ROUTE_UB)
+    routeWords = Pr135::RouteWords(*params_.tilingData, routeWords);
+    scratch.retainSnapshot = routeWords > static_cast<uint32_t>(bufferConfig.routeItemsPerBatch) &&
+                             FlashCompactPair(params_.tilingData);
+#elif defined(EP64_PR135_PULL)
+    if (Pr135::Target(*params_.tilingData)) {
+        scratch.keepRows = Pr135::Keep(EP64_PR135_PULL, bufferConfig.bufferCount);
+    }
+#endif
+#if defined(EP64_PR135_ROUTE_UB) || defined(EP64_PR135_PULL)
+    scratch.observePolicy = timer_.Enabled();
+#endif
     const auto resident = MakeAiv1ResidentUbLayout(
         commonConfig_.tokenHiddenDim, commonConfig_.worldSize, commonConfig_.moeExpertPerRank,
-        bufferConfig.routeItemsPerBatch, bufferConfig.bufferCount, context.quantTokenScaleAlignBytes, combineSlots);
+        routeWords, bufferConfig.bufferCount, context.quantTokenScaleAlignBytes, combineSlots);
     uint32_t cumsumInfoTensorAddr = static_cast<uint32_t>(resident.dispatchBase);
     scratch.cumsumInfoTensor =
         LocalTensor<int32_t>(TPosition::VECCALC, cumsumInfoTensorAddr, cumsumInfoTensorSize / sizeof(int32_t));
     // compact route 已消除 mask 扫描，只保留一份接收 index batch。
     uint32_t validTopkIndexTensorAddr = static_cast<uint32_t>(resident.routeIndicesBase);
     uint32_t validTopkIndexTensorSize = Ops::Base::CeilAlign(
-        static_cast<int64_t>(bufferConfig.routeItemsPerBatch * sizeof(int32_t)), static_cast<int64_t>(ALIGN_32));
+        static_cast<int64_t>(routeWords * sizeof(int32_t)), static_cast<int64_t>(ALIGN_32));
     scratch.validTopkIndexTensor =
         LocalTensor<int32_t>(TPosition::VECCALC, validTopkIndexTensorAddr, validTopkIndexTensorSize / sizeof(int32_t));
     scratch.copyTmpBaseAddr = static_cast<uint32_t>(resident.dispatchCopyBase);

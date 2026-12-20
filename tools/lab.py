@@ -12,19 +12,21 @@ HERE = Path(__file__).resolve().parent
 EP = HERE.parent / "DeepEP"
 SCRIPTS = EP / "experiments/megamoe/scripts"
 SIZES = (32, 64, 128, 256, 512, 1024)
+sys.path.insert(0, str(SCRIPTS))
+from ep64_variants import PR135, VARIANTS, trial_variants
 
 
 def load(path):
     return json.loads(path.read_text(encoding="utf8"))
 
 
-def select(suite, bs):
+def select(suite, bs, variant="tag32"):
     selected = []
     for name in load(suite / "runs.json"):
         run = suite.parent / name
         launch = load(run / "launch.json")
         if (
-            launch.get("ep64_variant") == "tag32"
+            launch.get("ep64_variant") == variant
             and launch.get("mode") == "perf"
             and not launch.get("ep64_regression_config")
             and launch.get("measure_timer")
@@ -32,13 +34,22 @@ def select(suite, bs):
         ):
             selected.append(run)
     if len(selected) != 1:
-        raise ValueError("Need exactly one paired tag32 Flash perf run for this BS")
+        raise ValueError(
+            f"Need exactly one paired {variant} Flash perf run for this BS"
+        )
     run = selected[0]
     if load(run / "success.json") != {"run_id": run.name, "prepared_only": False}:
         raise ValueError("Incomplete tag32 run")
     flags = load(run / "ep64_build.json")["flags"]
     if not {"-DEP64_PAIR_TRACE=1", "-DEP64_ROUTE_TAG"}.issubset(flags):
         raise ValueError("Use tag32 from this repository")
+    wanted = {
+        "-DEP64_" + item
+        for item in VARIANTS[variant].split()
+        if item.startswith("PR135_")
+    }
+    if {flag for flag in flags if flag.startswith("-DEP64_PR135_")} != wanted:
+        raise ValueError("Candidate flags do not match the requested trial")
     import csv
 
     with (suite / "summary.csv").open(encoding="utf-8-sig", newline="") as f:
@@ -48,11 +59,11 @@ def select(suite, bs):
             if r["run"] == run.name
             and r["accuracy"] == "PASS"
             and int(r["bs"]) == bs
-            and r["variant"] == "tag32"
+            and r["variant"] == variant
             and r["accuracy_run"]
         ]
     if len(valid) != 1:
-        raise ValueError("Missing matching tag32 accuracy PASS")
+        raise ValueError(f"Missing matching {variant} accuracy PASS")
     return run
 
 
@@ -67,12 +78,26 @@ def main():
     commands = parser.add_subparsers(dest="mode", required=True)
     prep = commands.add_parser("prepare")
     prep.add_argument("--hosts-file", type=Path, required=True)
-    prep.add_argument("--sizes", default="128,512")
+    prep.add_argument(
+        "--sizes", help="Default 128,512 for tag32, all six powers of two for PR135"
+    )
     prep.add_argument("--plan", action="store_true")
     prep.add_argument("--regression", action="store_true")
+    prep.add_argument(
+        "--variant",
+        choices=("tag32", *PR135, "pr135"),
+        default="tag32",
+        help="Run the tag32 control first. pr135 runs all isolated candidates.",
+    )
+    prep.add_argument(
+        "--reuse-suite",
+        type=Path,
+        help="Reuse wheels from a same-commit suite, remeasure all cases",
+    )
     for mode in ("inspect", "pair", "report", "run"):
         sub = commands.add_parser(mode)
         sub.add_argument("--suite", type=Path, required=True)
+        sub.add_argument("--variant", choices=("tag32", *PR135), default="tag32")
         sub.add_argument("--bs", type=int, required=True, choices=SIZES)
         sub.add_argument(
             "--dir",
@@ -106,6 +131,10 @@ def main():
             )
     args = parser.parse_args()
     if args.mode == "prepare":
+        if args.sizes is None:
+            args.sizes = (
+                "128,512" if args.variant == "tag32" else "32,64,128,256,512,1024"
+            )
         sizes = [int(s) for s in args.sizes.split(",")]
         if not set(sizes).issubset(SIZES) or len(set(sizes)) != len(sizes):
             parser.error("Use distinct BS from 32,64,128,256,512,1024")
@@ -114,7 +143,12 @@ def main():
             "--hosts-file",
             args.hosts_file.resolve(),
             "--variants",
-            "tag32",
+            ",".join(trial_variants(args.variant)),
+            *(
+                ["--reuse-suite", args.reuse_suite.resolve()]
+                if args.reuse_suite
+                else []
+            ),
             "--bs",
             args.sizes,
             *([] if args.regression else ["--flash-only"]),
@@ -122,7 +156,7 @@ def main():
             cwd=EP,
         )
         return
-    run = select(args.suite.resolve(), args.bs)
+    run = select(args.suite.resolve(), args.bs, args.variant)
     out = args.dir.resolve()
     common = ["--run", run, "--bs", args.bs]
 
@@ -148,7 +182,6 @@ def main():
         import getpass
         import signal
 
-        sys.path.insert(0, str(SCRIPTS))
         import batch_launch
 
         if not 1024 <= args.port <= 65533:
@@ -161,7 +194,7 @@ def main():
                     "--shared-code",
                     str(EP),
                     "--ep64-variant",
-                    "tag32",
+                    args.variant,
                     "--mode",
                     "perf",
                     "--measure-timer",
@@ -181,6 +214,8 @@ def main():
                 "pair",
                 "--suite",
                 args.suite.resolve(),
+                "--variant",
+                args.variant,
                 "--bs",
                 args.bs,
                 "--dir",

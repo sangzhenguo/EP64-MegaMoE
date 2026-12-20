@@ -94,11 +94,13 @@ def verify(run, bs, folder, ranks, engine):
     builds = set()
     changed = []
     clocks = set()
+    variant = read(run / "launch.json")["ep64_variant"]
     for r in range(64):
         data = read(folder / f"capture_{r}.json")
         match = read(run / f"bs_{bs}/rank_{r}/bs_{bs}/match.json")
         if (
             data["identity"] != match
+            or data.get("variant", "tag32") != variant
             or match["rank"] != r
             or match["bs"] != bs
             or data["source"] != run.name
@@ -405,7 +407,10 @@ def main():
     launch = read(args.run / "launch.json")
     if (
         launch["mode"] != "perf"
-        or launch["ep64_variant"] != "tag32"
+        or not (
+            launch["ep64_variant"] == "tag32"
+            or launch["ep64_variant"].startswith("tag32_")
+        )
         or launch["input"] != "fp8"
         or not launch.get("measure_timer")
         or args.bs not in launch["config"]["bs_values"]
@@ -429,6 +434,7 @@ def main():
     stats.update(
         bs=args.bs,
         source=args.run.name,
+        variant=launch["ep64_variant"],
         available=available,
         requested=ranks,
         untraced_ranks=sorted(set(range(64)) - set(ranks)),
@@ -462,9 +468,10 @@ def main():
     if args.dg_dir:
         if stats["ep"]["clock"] != stats["pod"]["clock"]:
             raise ValueError("Mismatched device timing methods")
-        perf, errors = compare(args.ep_dir, args.dg_dir, args.bs)
+        perf, errors = compare(args.ep_dir, args.dg_dir, args.bs, stats["variant"])
         for item in perf:
             item["clock"] = stats["ep"]["clock"]
+            item["variant"] = stats["variant"]
         write_csv(args.out / "performance.csv", perf)
         write_csv(args.out / "output_errors.csv", errors)
         stats["performance"] = perf

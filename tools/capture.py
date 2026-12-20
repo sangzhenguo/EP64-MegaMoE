@@ -44,7 +44,10 @@ def main():
     if (
         launch["mode"] != "perf"
         or launch["input"] != "fp8"
-        or launch["ep64_variant"] != "tag32"
+        or not (
+            launch["ep64_variant"] == "tag32"
+            or launch["ep64_variant"].startswith("tag32_")
+        )
         or launch.get("ep64_regression_config")
         or cfg.get("activation_clamp") != 10
         or cfg.get("shared_weight_bits") != 8
@@ -105,7 +108,9 @@ def main():
             or load(files("deep_ep").joinpath("_build_info.json"))
             != load(run / "artifacts.json")["build"]
         ):
-            raise ValueError("Install the exact tag32 wheel recorded in artifacts.json")
+            raise ValueError(
+                f"Install the matching {launch['ep64_variant']} wheel recorded in artifacts.json"
+            )
         store = ops.StoreGroup.from_env()
         revision = stamp["commit"]
         api_hash = hashlib.sha256(
@@ -236,7 +241,9 @@ def main():
             P.N_CORE_COUNT, P.COUNTERS_PER_CORE
         )
         diagnostic = decode(
-            counters[:, start : start + 12].contiguous().cpu().tolist(), "tag32", bs
+            counters[:, start : start + 12].contiguous().cpu().tolist(),
+            launch["ep64_variant"],
+            bs,
         )
     if rank in ranks:
         values = timer.cpu().numpy().astype("<i8", copy=False).reshape(-1)
@@ -251,6 +258,7 @@ def main():
                 stream.write(memoryview(values).cast("B"))
             dg_timer.export_trace(values, out, rank=rank)
     report = {
+        "variant": launch["ep64_variant"],
         "samples": samples,
         "clock": "NPU Event",
         "hardware_rounds": DETAIL_ROUNDS if rank in ranks else 0,

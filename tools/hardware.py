@@ -44,7 +44,7 @@ def parse_rank(directory, engine, rank, bs):
     rows = []
     traces = []
     missing = []
-    pid = rank * 2 + (1 if engine == "tag32" else 2)
+    pid = rank * 2 + (2 if engine == "POD" else 1)
     traces.append(
         {
             "ph": "M",
@@ -153,7 +153,8 @@ def export_detail(out, ep, pod, ranks, bs, stages, events, write_csv, stats):
     samples = []
     traces = []
     summaries = []
-    for engine, folder in (("tag32", ep), ("POD", pod)):
+    variant = stats.get("variant", "tag32")
+    for engine, folder in ((variant, ep), ("POD", pod)):
         for r in ranks:
             path = folder / f"hardware_{r}"
             try:
@@ -224,11 +225,11 @@ def export_detail(out, ep, pod, ranks, bs, stages, events, write_csv, stats):
         }
         if not keys:
             continue
-        lines.extend([f"### 卡 {r}", "|指标|tag32|POD|", "|---|---:|---:|"])
+        lines.extend([f"### 卡 {r}", f"|指标|{variant}|POD|", "|---|---:|---:|"])
         for name, unit in keys:
             cells = [
                 f"{vals[name, unit, e]:.5g}{unit}" if (name, unit, e) in vals else "—"
-                for e in ("tag32", "POD")
+                for e in (variant, "POD")
             ]
             lines.append("|" + name + "|" + "|".join(cells) + "|")
         lines.append("")

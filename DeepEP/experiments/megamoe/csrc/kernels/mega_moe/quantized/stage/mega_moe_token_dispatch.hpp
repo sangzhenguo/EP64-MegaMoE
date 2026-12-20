@@ -23,6 +23,7 @@
 #include "mega_moe_token_quant.hpp"
 #include "../../stage/mega_moe_count_arrival.hpp"
 #include "../common/aiv1_async_events.hpp"
+#include "../common/ep64_pr135.hpp"
 #include "../common/strided_row_owner.hpp"
 
 namespace MegaMoeOptimizedImpl {
@@ -51,6 +52,16 @@ struct TokenDispatchScratch {
     GlobalTensor<int32_t> expertRevNumsGlobalTensor;
     GlobalTensor<int32_t> cumsumInfoGlobalTensor;
     LocalTensor<int32_t> validTopkIndexTensor;
+#if defined(EP64_PR135_ROUTE_UB)
+    bool retainSnapshot = false;
+    uint32_t retainedReads = 0U;
+#elif defined(EP64_PR135_PULL)
+    uint32_t keepRows = 1U;
+    uint32_t peakRows = 0U;
+#endif
+#if defined(EP64_PR135_ROUTE_UB) || defined(EP64_PR135_PULL)
+    bool observePolicy = false;
+#endif
     LocalTensor<int32_t> cumsumInfoTensor;
     // Contiguous runtime-sized ring. A slot view is built from this UB base on demand.
     uint32_t copyTmpBaseAddr;
@@ -263,17 +274,27 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
         // The snapshot is resident only when route storage alone covers
         // all 512 words. Otherwise its tail aliases the payload ring.
         const auto gm = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.expertCountRecvPtr);
-        const uint32_t word = context.bufferConfig.routeItemsPerBatch >= 512 ?
+        const bool resident = context.bufferConfig.routeItemsPerBatch >= 512
+#if defined(EP64_PR135_ROUTE_UB)
+            || scratch.retainSnapshot
+#endif
+            ;
+        const uint32_t word = resident ?
             static_cast<uint32_t>(scratch.validTopkIndexTensor.GetValue(offset)) :
             static_cast<uint32_t>(ReadGmByPassDCache(gm + offset));
         if ((word & 0x800000U) != 0U) {
+#if defined(EP64_PR135_ROUTE_UB)
+            if (scratch.observePolicy && scratch.retainSnapshot) scratch.retainedReads += copyNum;
+#endif
             const uint32_t ordinal = (copyStartIdx - slot * context.routeIndexAlignSize) / sizeof(int32_t);
             encoded = 0x80000000U | ((word & 0x3fffffU) >> (11U * ordinal));
         }
     }
     for (int32_t issueIdx = 0; issueIdx < copyNum; ++issueIdx) {
         const uint32_t keep = params.tilingData->topkWeightsPrefetch != 0U ? bufferCount - 1U :
-#if defined(EP64_KEEP)
+#if defined(EP64_PR135_PULL)
+                              scratch.keepRows;
+#elif defined(EP64_KEEP)
                               (bufferCount > EP64_KEEP ? EP64_KEEP : bufferCount - 1U);
 #else
                               (bufferCount > 1 ? 1U : 0U);
@@ -295,6 +316,10 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
                                                                      remoteRankGlobalTensor);
         }
         ++progress.issuedRows;
+#if defined(EP64_PR135_PULL)
+        const uint32_t live = progress.issuedRows - progress.storedRows;
+        if (scratch.observePolicy && live > scratch.peakRows) scratch.peakRows = live;
+#endif
     }
 }
 
@@ -803,6 +828,9 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
         } while (stale != 0U);
         return;
     }
+#if defined(EP64_PR135_ROUTE_UB)
+    scratch.retainSnapshot = false;  // No complete epoch-checked UB image on the scalar fallback.
+#endif
     // Unusual small-token-buffer / large-expert-table shapes retain a bounded-UB path.
     for (uint32_t expert = 0; expert < common.moeExpertPerRank; ++expert) {
         for (uint32_t source = 0; source < common.worldSize; ++source) {

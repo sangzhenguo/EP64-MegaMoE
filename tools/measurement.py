@@ -94,6 +94,10 @@ def benchmark_report(run, bs, out):
     from paired import POD_REV
 
     ep_rev = json.loads((run / "ep64_build.json").read_text())["commit"]
+    launch = run / "launch.json"
+    variant = (
+        json.loads(launch.read_text())["ep64_variant"] if launch.exists() else "tag32"
+    )
     rows = []
     for engine, revision in [("ep", ep_rev), ("pod", POD_REV)]:
         per_rank = []
@@ -137,6 +141,7 @@ def benchmark_report(run, bs, out):
             {
                 "engine": engine,
                 "bs": bs,
+                "variant": variant,
                 "clock": "NPU Event",
                 "rounds": len(maxima),
                 "p50_us": median(maxima),

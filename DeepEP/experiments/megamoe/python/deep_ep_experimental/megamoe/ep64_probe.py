@@ -23,6 +23,36 @@ def decode(words, variant, bs, *, flash_shape=True, experts=384):
             "Check SHMEM UDMA, QPs, board, optimized kernel and wheel."
         )
     extra = {}
+    if variant.startswith("tag32_"):
+        if len(words[0]) != 12:
+            raise RuntimeError("Missing PR135 diagnostic padding")
+        raw = [int(row[9]) for row in owners]
+        if min(raw) < 0:
+            raise RuntimeError("Negative PR135 diagnostic")
+        if variant == "tag32_e384":
+            cube = [int(row[2]) for row in words[0::3]]
+            if cube != raw or len(set(raw)) != 1 or raw[0] not in (0, 1):
+                raise RuntimeError("GMM2 compute/completion ownership mismatch")
+            extra.update(balanced_groups=sum(raw), pr135_hit=bool(raw[0]))
+        elif variant in ("tag32_pull3", "tag32_pull4"):
+            depth = int(variant[-1])
+            if max(raw) > depth:
+                raise RuntimeError("More pending pulls than ring slots")
+            extra.update(pull_peak=max(raw), pr135_hit=max(raw) == depth)
+        elif variant == "tag32_route_ub":
+            extra.update(retained_indices=sum(raw), pr135_hit=any(raw))
+        elif variant == "tag32_act_first":
+            extra.update(activation_yields=sum(raw), pr135_hit=any(raw))
+        else:
+            raise ValueError(f"Unknown PR135 variant {variant}")
+        target = flash_shape and experts == 384 and 0 < bs <= 1024
+        if variant in ("tag32_e384","tag32_route_ub"):
+            target = target and bs <= 256
+        if variant == "tag32_act_first":
+            target = target and bs > 256
+        if not target and extra["pr135_hit"]:
+            raise RuntimeError("PR135 policy changed a control shape")
+        extra["pr135_eligible"] = target
     if variant.startswith("power_") and len(words[0]) != 12:
         raise RuntimeError("Missing power profile diagnostics")
     if len(words[0]) >= 10:
@@ -34,7 +64,7 @@ def decode(words, variant, bs, *, flash_shape=True, experts=384):
         if variant in ("wave2", "wave2_tag", "wave3") and active and bs <= 256:
             if groups != (3 if variant == "wave3" else 2):
                 raise RuntimeError("Short Wave did not activate")
-        if variant in ("tag32", "wave2_tag") and active and tag != 1:
+        if (variant in ("tag32", "wave2_tag") or variant.startswith("tag32_")) and active and tag != 1:
             raise RuntimeError("Packed return address did not activate")
         remote = sum(int(row[4]) for row in owners)
         batched = sum(int(row[5]) for row in owners)
@@ -42,7 +72,7 @@ def decode(words, variant, bs, *, flash_shape=True, experts=384):
         tail = {int(row[9]) for row in words[0::3]}
         if len(tail) != 1 or not 0 <= batches <= batched <= remote:
             raise RuntimeError("Inconsistent producer slots or send counters")
-        extra = dict(
+        extra.update(
             wave_groups=groups,
             packed_route=tag,
             remote_rows=remote,
@@ -110,7 +140,7 @@ def check_run(variant, buffer, bs, call, group, rank, case, model, ids):
             flash_shape=flash_shape,
             experts=model["num_experts"],
         )
-    verify_rows = variant.startswith("power_") and diagnostic["transport"] == "udma"
+    verify_rows = variant.startswith(("power_", "tag32_")) and diagnostic["transport"] == "udma"
     if verify_rows:
         # Input routes describe the other direction. Compare only global totals.
         local_experts = model["num_experts"] // group.size()

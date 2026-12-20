@@ -15,7 +15,7 @@ import uuid
 import batch_launch
 import ep64_history
 import ep64_regression as regression
-from ep64_variants import VARIANTS
+from ep64_variants import VARIANTS, trial_variants
 
 ROOT = Path(__file__).resolve().parents[3]
 SUITES = {
@@ -26,6 +26,7 @@ SUITES = {
     "shared": "full,serial_route,aiv_writeback,no_reuse,no_native_b,no_defer_store,no_flag_group",
     "new": "full,early_reduce,first_expert,cast4,cast8",
     "pipeline": "full,tag32,wave2,wave3,wave2_tag",
+    "pr135": ",".join(trial_variants("pr135")),
     "tails": "full,tail_control,tail192",
     "submit": "full,no_batch,early_quiet,batch2,batch3",
     "power": "full,power_v1",
@@ -111,6 +112,15 @@ def read_case(run, bs):
         wheel_sha256=artifact["wheel_sha256"],
         run=run.name,
     )
+    if stamp["variant"].startswith("tag32_"):
+        hits = sum(p["pr135_hit"] for p in probe)
+        eligible = sum(p["pr135_eligible"] for p in probe)
+        row.update(pr135_hit_ranks=hits, pr135_eligible_ranks=eligible,
+                   pr135_status="CONTROL" if not eligible else "NO_HIT" if not hits else
+                   "ACTIVE" if hits == eligible else "PARTIAL")
+        for field in ("retained_indices", "balanced_groups", "activation_yields", "pull_peak"):
+            if field in probe[0]:
+                row[field] = (max if field=="pull_peak" else sum)(p[field] for p in probe)
     if "remote_rows" in probe[0]:
         for field in ("remote_rows", "batched_rows", "submissions", "tail_experts"):
             row[field] = sum(p[field] for p in probe)
@@ -149,6 +159,12 @@ def read_case(run, bs):
         ):
             raise ValueError(f"Rank samples disagree with timer_pair.json: {case}")
         row.update(result)
+        if (not launch.get("ep64_regression_config") and launch["input"] == "fp8"
+                and stamp["variant"].startswith("tag32")):
+            matches = [load(run / f"bs_{bs}/rank_{r}/bs_{bs}/match.json") for r in range(64)]
+            if any(rec["rank"] != r or rec["bs"] != bs for r, rec in enumerate(matches)):
+                raise ValueError(f"Wrong rank or size for tag32 input: {case}")
+            row["input_digest"] = hashlib.sha256(json.dumps(matches, sort_keys=True).encode()).hexdigest()
     return row
 
 
@@ -190,6 +206,8 @@ def read_runs(directory, jobs, policy=None, cache=None):
                 if identity in accuracy:
                     raise ValueError(f"Duplicate accuracy case: {case}, {variant}, {bs}")
                 accuracy[identity] = row
+                if variant == "tag32":
+                    reference["tag32_digest", case, bs] = row["digest"]
                 if variant == "full":
                     reference["digest", case, bs] = row["digest"]
             else:
@@ -202,11 +220,25 @@ def read_runs(directory, jobs, policy=None, cache=None):
                     max_mixed_error=checked["max_mixed_error"],
                     accuracy_run=checked["run"],
                 )
+                if variant in ("tag32", "tag32_pull3"):
+                    reference["timing", variant, case, bs] = row
                 if variant in ("full", "power_v1"):
                     reference[variant, case, bs] = row["p50_us"]
             rows.append(row)
     for row in rows:
         case, bs = row["config"], row["bs"]
+        if ("tag32_digest", case, bs) in reference:
+            row["exact_vs_tag32"] = row["digest"] == reference["tag32_digest", case, bs]
+        if "p50_us" in row and row["variant"].startswith("tag32"):
+            for base in (("tag32","tag32_pull3") if row["variant"]=="tag32_pull4" else ("tag32",)):
+                ref = reference.get(("timing",base,case,bs))
+                if ref:
+                    if row.get("input_digest") != ref.get("input_digest"):
+                        raise ValueError(f"Different inputs or rank placement: {base} vs {row['variant']} BS={bs}")
+                    for metric in ("p50","p95"):
+                        delta = row[metric+"_us"] - ref[metric+"_us"]
+                        row[f"{metric}_vs_{base}_us"] = delta
+                        row[f"{metric}_vs_{base}_pct"] = 100 * delta / ref[metric+"_us"]
         if ("digest", case, bs) in reference:
             row["exact_vs_full"] = row["digest"] == reference["digest", case, bs]
         for baseline in ("full", "power_v1"):
@@ -215,6 +247,18 @@ def read_runs(directory, jobs, policy=None, cache=None):
                 row[f"delta_vs_{baseline}_us"] = row["p50_us"] - base
                 row[f"delta_vs_{baseline}_pct"] = 100 * (row["p50_us"] / base - 1)
     return rows
+
+
+def write_trials(directory, trials):
+    fields = ("variant", "bs", "pr135_status", "pr135_hit_ranks", "pr135_eligible_ranks",
+              "retained_indices", "pull_peak", "balanced_groups", "activation_yields",
+              "accuracy", "exact_vs_tag32", "p50_us", "p95_us", "p50_vs_tag32_us", "p50_vs_tag32_pct",
+              "p95_vs_tag32_us", "p95_vs_tag32_pct", "p50_vs_tag32_pull3_us", "p50_vs_tag32_pull3_pct",
+              "p95_vs_tag32_pull3_pct", "off_drift_us", "timer_cost_pct", "run", "commit", "wheel_sha256")
+    with (directory / "pr135.csv").open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(trials)
 
 
 def report(directory, *, final=True, cache=None):
@@ -237,18 +281,31 @@ def report(directory, *, final=True, cache=None):
         if final:
             for row in rows:
                 if "p50_us" in row:
+                    if "p50_vs_tag32_pct" in row:
+                        print(f"{row['variant']:18s} {row['config']:24s} BS={row['bs']:5} "
+                              f"P50={row['p50_us']:.3f}us vs_tag32={row['p50_vs_tag32_pct']:+.2f}% "
+                              f"P95_vs_tag32={row['p95_vs_tag32_pct']:+.2f}% "
+                              f"exact={row['exact_vs_tag32']} path={row.get('pr135_status','BASE')}", flush=True)
+                        continue
                     print(
                         f"{row['variant']:18s} {row['config']:24s} BS={row['bs']:5} P50={row['p50_us']:9.3f} "
                         f"P95={row['p95_us']:9.3f} delta_us={row.get('delta_vs_full_us', float('nan')):+.3f} "
                         f"exact={row.get('exact_vs_full', 'N/A')}"
                     )
         print("[CSV]", directory / "summary.csv", flush=True)
+        trials = [row for row in rows if row["config"] == "flash" and row["variant"].startswith("tag32_")
+                  and "p50_us" in row]
+        if trials:
+            write_trials(directory, trials)
     if final:
         status = "NOT_RUN"
         if policy:
             measurements = [r for r in rows if r["config"] != "flash" and "p50_us" in r]
             decision, details = regression.evaluate(policy, measurements)
             status = decision["status"]
+        if any(r.get("exact_vs_tag32") is False for r in rows if r["variant"].startswith("tag32_")
+               and "p50_us" in r and r["config"] == "flash"):
+            raise RuntimeError("Output differs from tag32. Inspect summary.csv before using timing results.")
         if jobs:
             ep64_history.record_suite(directory, rows, load(directory.parent / jobs[0] / "launch.json"), status)
         if policy:
@@ -365,7 +422,8 @@ def main(argv=None):
     if not args.hosts_file or len(set(variants)) != len(variants) or set(variants) - VARIANTS.keys():
         parser.error("Supply --hosts-file and distinct names from " + ", ".join(VARIANTS))
     if args.bs is None:
-        args.bs = "32,64,128,256,512,1024" if any(v.startswith("power_") for v in variants) else "32,512"
+        extended = any(v.startswith(("power_", "tag32_")) for v in variants)
+        args.bs = "32,64,128,256,512,1024" if extended else "32,512"
     if any(not 1 <= int(s) <= 1025 for s in args.bs.split(",")):
         parser.error("Use 1..1024 or 1025 as a fallback check")
     directory = ROOT / "benchmark-runs" / f"flash_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"

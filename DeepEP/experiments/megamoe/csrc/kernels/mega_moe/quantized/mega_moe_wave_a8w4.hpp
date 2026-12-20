@@ -112,6 +112,9 @@ private:
     static constexpr bool ASYNC_GMM1 = true;
     // 两层同向分核；执行、空任务判断与完成通知必须共用这个方向。
     bool reverseDown_ = false;
+#if defined(EP64_PR135_BALANCE)
+    bool balanceSix_ = false;
+#endif
     bool splitTail_ = false;
 #if defined(EP64_PROBE)
     uint32_t remoteRows_ = 0U;
@@ -268,6 +271,19 @@ private:
             }
         }
         firstG2_ = (sharedTiles + groups * (commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF / GMM1_TASK_N)) % 32U;
+#if defined(EP64_PR135_BALANCE)
+        // The published group count is modulo 32. A skewed expert can split
+        // into two panels while another is empty. Check the real count table.
+        if (Pr135::Target(*params_.tilingData) && bs <= 256U && groups == 6U &&
+            GMM1_TASK_N == 128U && L1_TILE_N == 256U && GMM1_TILE_M == 256U) {
+            balanceSix_ = true;
+            for (uint32_t i = 0; i < 6U; ++i) {
+                const auto n = GetExpertTokenCountFromWorkspace(
+                    params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, 6U, i);
+                if (!Pr135::OnePanel(n)) balanceSix_ = false;
+            }
+        }
+#endif
     }
 #if ACLSHMEM_UDMA_SUPPORTED
     bool peerPut_ = false;
@@ -803,6 +819,13 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextGmm
         const uint32_t rows =
             static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - cursor.slice.begin.globalTokenIndex);
         const uint32_t tiles = GetMGroupCountForRows(rows, GMM1_TILE_M) * nTiles;
+#if defined(EP64_PR135_BALANCE)
+        // AIV1 must replay the producer's mapping before testing ownership.
+        cursor.startBlockIdx = Pr135::DownOrigin(balanceSix_, cursor.slice.begin.expertIdx, firstG2_, cursor.startBlockIdx);
+#if defined(EP64_PROBE)
+        if (balanceSix_ && cursor.slice.begin.expertIdx == 5U) timer_.FlashProbe(9, 1);
+#endif
+#endif
         const bool owns =
             GetGmmFirstOwnedTile(job.jobIndex, job.totalJobs, cursor.startBlockIdx, reverseDown_) < tiles;
         cursor.startBlockIdx = (cursor.startBlockIdx + tiles) % job.totalJobs;
@@ -897,8 +920,17 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     Aiv1ActivationUb::Init();
     uint64_t dispatchWave = 0U;
     bool preferCombine = false;
+#if defined(EP64_PR135_ACT)
+    const bool finishFirst = !computeReplay_ && Pr135::Target(*params_.tilingData) && commonConfig_.tokenNum > 256U;
+    bool yieldedDispatch = false;
+    uint32_t activationYields = 0U;
+#endif
     while (hasActivation || activationPending_ || hasCombine || !shared.done || dispatchAsync_.pending ||
            dispatch.expertIdx < commonConfig_.moeExpertPerRank || hasCompletion) {
+#if defined(EP64_PR135_ACT)
+        const bool lastYield = yieldedDispatch;
+        yieldedDispatch = false;
+#endif
         bool progressed = RetireActivation();
         if (progressed && shared.nextRoutedCompletionCoversShared) {
             this->PublishSharedStore(shared);
@@ -946,6 +978,18 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             preferCombine = false;
             progressed = true;
         } else if (hasDispatch) {
+#if defined(EP64_PR135_ACT)
+            // This kernel submits a whole activation tile in one call. Its
+            // MTE3 store is still pending. Allow the existing retirement at
+            // the loop head to publish it before starting another pull.
+            // Never postpone a pending Dispatch completion or two turns in a row.
+            if (Pr135::YieldToActivation(finishFirst, activationPending_, dispatchAsync_.pending,
+                                         dispatch.globalTokenIndex >= GMM1_TILE_M, lastYield)) {
+                yieldedDispatch = true;
+                if (timer_.Enabled()) ++activationYields;
+                continue;
+            }
+#endif
             if (!dispatchAsync_.pending && dispatchGroups >= mGroupsPerWave_) {
                 dispatchGroups = 0U;
                 ++dispatchWave;
@@ -988,6 +1032,14 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         timer_.FlashProbe(4, remoteRows_);
         timer_.FlashProbe(5, batchedRows_);
         timer_.FlashProbe(6, submittedBatches_);
+        // Slot 9 on AIV1 is unused by tag32 (tail probes only use AIC slot 9).
+#if defined(EP64_PR135_ROUTE_UB)
+        timer_.FlashProbe(9, tokenDispatchScratch_.retainedReads);
+#elif defined(EP64_PR135_PULL)
+        timer_.FlashProbe(9, tokenDispatchScratch_.peakRows);
+#elif defined(EP64_PR135_ACT)
+        timer_.FlashProbe(9, activationYields);
+#endif
     }
 #endif
     DrainCombineRowBuffers(combineRowSequence_, waveCombineBuffers_.rowBufferCount, waveCombineBuffers_.eventBase);
@@ -1032,6 +1084,14 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
             const auto& job = gmmExecutionConfig_.blockJob;
             const uint32_t tiles = GetMGroupCountForRows(slice.rowCount, GMM1_TILE_M) *
                                    Ops::Base::CeilDiv(commonConfig_.tokenHiddenDim, uint32_t(L1_TILE_N));
+#if defined(EP64_PR135_BALANCE)
+            startBlockIdx = Pr135::DownOrigin(balanceSix_, expertIdx, firstG2_, startBlockIdx);
+#if defined(EP64_PROBE)
+            if constexpr (g_coreType == AIC) {
+                if (balanceSix_ && expertIdx == 5U) timer_.FlashProbe(2, 1);
+            }
+#endif
+#endif
             const bool owns =
                 GetGmmFirstOwnedTile(job.jobIndex, job.totalJobs, startBlockIdx, reverseDown_) < tiles;
             this->template RunGmm2CombineForExpert<FuseGateUp>(gmm2ExpertContext, slice, gmm2AddrInfo, startBlockIdx,
@@ -1061,6 +1121,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     // GMM1/GMM2 交错流水只记录一次阶段入口，各 Wave 完成轮次由独立计数记录。
     exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::MOE_GMM1_ACTIVATION);
     DispatchBuffInit();
+#if defined(EP64_PR135_PULL)
+    // Keep the allocation and the metadata/Combine bases unchanged. Only the
+    // active ring and its modulo/event waits become three or four slots wide.
+    if (Pr135::Target(*params_.tilingData) && tokenDispatchConfig_.bufferConfig.bufferCount > EP64_PR135_PULL) {
+        tokenDispatchConfig_.bufferConfig.bufferCount = EP64_PR135_PULL;
+    }
+#endif
 #if defined(EP64_WAVE_GROUPS) || defined(EP64_TAIL_FIRST)
     const bool eligible = !computeReplay_ && FlashPipeline::Matches(*params_.tilingData);
     mGroupsPerWave_ = FlashPipeline::WaveGroups(mGroupsPerWave_, commonConfig_.tokenNum, eligible);
@@ -1265,7 +1332,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         !params_.tilingData->variableTokenCounts && gmmExecutionConfig_.blockJob.totalJobs == 32U &&
         (commonConfig_.moeExpertPerRank == 6U || commonConfig_.moeExpertPerRank == 7U)) {
 #if !defined(EP64_NO_ORIGINS)
+#if defined(EP64_PR135_BALANCE)
+        this->sharedDownStart_ = balanceSix_ ? firstG2_ : gmm2StartBlockIdx;
+#else
         this->sharedDownStart_ = gmm2StartBlockIdx;
+#endif
 #endif
     }
     timer_.SetWave(OptimizedAscendTimer::NO_WAVE);

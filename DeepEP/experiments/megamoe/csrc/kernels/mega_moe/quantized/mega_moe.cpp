@@ -10,6 +10,7 @@
 #include "mega_moe_tiling.hpp"
 #include "common/mega_moe_constants.hpp"
 #include "common/mega_moe_aiv1_ub_layout.hpp"
+#include "common/ep64_pr135.hpp"
 #include "common/aiv1_async_events.hpp"
 #include <stdexcept>
 #include <string>
@@ -70,8 +71,12 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
                       Aiv1ResidentUbLayout::MetaWords == MegaMoeOptimizedImpl::INT32_PER_256B);
         const uint32_t slots = MegaMoeOptimizedImpl::Aiv1AsyncEvents::CombineSlots;
         const auto& config = tiling.dispatchBufferConfig;
+        uint32_t routeWords = config.routeItemsPerBatch;
+#if defined(EP64_PR135_ROUTE_UB)
+        routeWords = MegaMoeOptimizedImpl::Pr135::RouteWords(tiling, routeWords);
+#endif
         const auto resident = MegaMoeOptimizedImpl::MakeAiv1ResidentUbLayout(
-            tiling.h, tiling.epWorldSize, tiling.moeExpertPerRank, config.routeItemsPerBatch, config.bufferCount,
+            tiling.h, tiling.epWorldSize, tiling.moeExpertPerRank, routeWords, config.bufferCount,
             config.copyBufferBytes, slots);
         // 共享/路由激活使用同一64KiB credit；通信区容量错误在发射NPU前报告。
         if (!resident.valid || config.bufferCount > MegaMoeOptimizedImpl::Aiv1AsyncEvents::DispatchSlots ||

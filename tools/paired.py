@@ -164,13 +164,13 @@ def paired_trace(events, rank):
                 }
 
 
-def compare(ep, pod, bs):
+def compare(ep, pod, bs, variant="tag32"):
     import numpy as np
     from deep_ep_experimental.megamoe.performance import summarize_timer_pair
 
     records = []
     reports = []
-    for root, engine in [(ep, "tag32"), (pod, "POD")]:
+    for root, engine in [(ep, variant), (pod, "POD")]:
         data = [json.loads((root / f"capture_{r}.json").read_text()) for r in range(64)]
         if root == ep:
             for item in data:
@@ -245,11 +245,12 @@ def compare(ep, pod, bs):
 
 
 def summary_md(stats, aligned):
+    variant = stats.get("variant", "tag32")
     a, b = stats["performance"]
     lines = [
-        f"# EP64 · BS{stats['bs']} · tag32 与 POD",
+        f"# EP64 · BS{stats['bs']} · {variant} 与 POD",
         f"\n计时方式为 {a['clock']}，请勿跨计时方式混合历史数据。",
-        f"\n关闭打点后 tag32 比 POD 的 P50 差 {a['gap_us']:+.3f} µs（{a['gap_pct']:+.2f}%），P95 差 {a['p95_gap_us']:+.3f} µs。正数表示 tag32 用时更长。\n",
+        f"\n关闭打点后 {variant} 比 POD 的 P50 差 {a['gap_us']:+.3f} µs（{a['gap_pct']:+.2f}%），P95 差 {a['p95_gap_us']:+.3f} µs。正数表示 {variant} 用时更长。\n",
         "|实现|P50 µs|P95 µs|P99 µs|开启打点的 P50 变化|首段 / 末段 P50 µs|",
         "|---|---:|---:|---:|---:|---:|",
     ]
@@ -262,7 +263,7 @@ def summary_md(stats, aligned):
             f"\n同输入两套输出各卡最大相对 L2 误差为 {stats['max_rank_relative_l2']:.6g}。按 POD 输出向量长度归一化，另见 output_errors.csv。此数值不代替参考精度验证。",
             f"\n内部流水覆盖状态为 {stats['status']}，缺失 {len(stats['missing_categories'])} 项。\n",
             "## 单次打点观测 · 相对各自入口的时刻（µs）",
-            "每格依次为 tag32 / POD。发送和汇总看首次开始，计算和元数据看首次确认，通信完成看最后一次发送侧确认。缺失留为 —。发送端确认可能发生在本地汇总后。\n",
+            f"每格依次为 {variant} / POD。发送和汇总看首次开始，计算和元数据看首次确认，通信完成看最后一次发送侧确认。缺失留为 —。发送端确认可能发生在本地汇总后。\n",
             "|卡号|元数据就绪|第二层结果可读|发送开始|发送侧完成|汇总开始|",
             "|---|---:|---:|---:|---:|---:|",
         ]

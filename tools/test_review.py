@@ -369,3 +369,50 @@ def test_payload_coverage():
         paired.check_ep_work([send], 12, 1, probe)
     with pytest.raises(ValueError, match="reduced tokens"):
         paired.check_ep_work([send, reduce, reduce], 5, 2, probe)
+
+
+def test_pr135_candidate_plan(tmp_path, monkeypatch):
+    import lab
+
+    commands = []
+    monkeypatch.setattr(lab, "invoke", lambda *cmd, **kwargs: commands.append(cmd))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lab",
+            "prepare",
+            "--hosts-file",
+            "hosts.json",
+            "--plan",
+            "--variant",
+            "tag32_pull4",
+        ],
+    )
+    lab.main()
+    cmd = commands.pop()
+    assert cmd[cmd.index("--variants") + 1] == "tag32,tag32_pull3,tag32_pull4"
+    assert cmd[cmd.index("--bs") + 1] == "32,64,128,256,512,1024"
+    suite = tmp_path / "flash_test"
+    run = tmp_path / "selected"
+    save(suite / "runs.json", [run.name])
+    save(
+        run / "launch.json",
+        {
+            "ep64_variant": "tag32_pull4",
+            "mode": "perf",
+            "measure_timer": True,
+            "config": {"bs_values": [512]},
+        },
+    )
+    save(run / "success.json", {"run_id": run.name, "prepared_only": False})
+    flags = ["-DEP64_ROUTE_TAG", "-DEP64_PAIR_TRACE=1", "-DEP64_PR135_PULL=4"]
+    save(run / "ep64_build.json", {"flags": flags})
+    (suite / "summary.csv").write_text(
+        "run,accuracy,bs,variant,accuracy_run\nselected,PASS,512,tag32_pull4,acc\n"
+    )
+    assert lab.select(suite, 512, "tag32_pull4") == run
+    flags[-1] = "-DEP64_PR135_PULL=3"
+    save(run / "ep64_build.json", {"flags": flags})
+    with pytest.raises(ValueError, match="flags"):
+        lab.select(suite, 512, "tag32_pull4")
